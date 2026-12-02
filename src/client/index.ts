@@ -294,7 +294,8 @@ export class RunnerClient {
         /** A chat (id: 8 hex characters, chosen by the client), with the tools the harness may call. */
         start: (id: string, tools?: RunnerChatTool[]): Promise<{ id: string }> => this.request('POST', '/v1/chats', { id, ...(tools ? { tools } : {}) }),
         /** A message: its events as they come. Aborting the signal stops the harness. */
-        send: (id: string, message: { text: string; model: RunnerChatModel; attachments?: Array<{ name: string; mimeType: string; base64: string }> }, signal?: AbortSignal): AsyncIterable<RunnerChatEvent> =>
+        /** With `tools` (2.1) the tools of the chat become these, for this message and the next ones; without, they stay. */
+        send: (id: string, message: { text: string; model: RunnerChatModel; attachments?: Array<{ name: string; mimeType: string; base64: string }>; tools?: RunnerChatTool[] }, signal?: AbortSignal): AsyncIterable<RunnerChatEvent> =>
             this.stream(`/v1/chats/${encodeURIComponent(id)}/messages`, message, signal),
         answerCall: async (id: string, callId: string, answer: { result?: unknown; isError?: boolean }): Promise<boolean> =>
             (await this.request<{ answered: boolean }>('POST', `/v1/chats/${encodeURIComponent(id)}/calls/${encodeURIComponent(callId)}`, answer)).answered,

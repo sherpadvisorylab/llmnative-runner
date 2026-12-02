@@ -369,8 +369,12 @@ export class ServerChats {
         return { open: all.length, busy: all.filter((chat) => chat.busy).length };
     }
 
-    /** A message of the person, answered by the harness of `model` in the chat; its events as they come. */
-    async send(id: string, text: string, model: ChatModel, emit: (event: ChatEvent) => void, files: ChatFile[] = []): Promise<void> {
+    /**
+     * A message of the person, answered by the harness of `model` in the chat; its events as they come. With `tools`
+     * (2.1) the tools of the chat become these, for this message and the next ones (the person moved to another page
+     * of the app); without, the chat keeps the ones it had.
+     */
+    async send(id: string, text: string, model: ChatModel, emit: (event: ChatEvent) => void, files: ChatFile[] = [], tools?: unknown): Promise<void> {
         const chat = this.chats.get(id);
         if (!chat) throw new ChatError('no-chat', 404);
         if (chat.busy) throw new ChatError('busy', 409);
@@ -388,6 +392,8 @@ export class ServerChats {
         // How much Claude Code reasons; opencode by the variant of the model.
         const effort = engine === 'claude-code' && model.effort && /^(low|medium|high|xhigh|max)$/.test(model.effort) ? model.effort : undefined;
         chat.busy = true;
+        // The same checks as at the start of the chat; the MCP server is written again for each message, nothing restarts.
+        if (tools !== undefined) chat.tools = this.deps.toolsUrl ? toolsOf(tools) : [];
         // The files of the message in the container, each message in a folder of its own; the harness told where.
         if (files.length) {
             const folder = `${CHAT_FILES_DIR}/${chat.messages + 1}`;
@@ -402,7 +408,7 @@ export class ServerChats {
         }
         chat.emit = emit;
         chat.lastActive = this.now();
-        const tools = chat.tools.length && this.deps.toolsUrl ? { list: chat.tools, url: this.deps.toolsUrl(chat.id), token: chat.token } : undefined;
+        const offered = chat.tools.length && this.deps.toolsUrl ? { list: chat.tools, url: this.deps.toolsUrl(chat.id), token: chat.token } : undefined;
         // The message in a file of the container (read by the harness), never in a variable when it is long or the
         // container can take a file: the brief of an agent may be far longer than a variable of the environment holds.
         let input: 'env' | 'file' | 'attach' = 'env';
@@ -441,7 +447,7 @@ export class ServerChats {
                         emit(event);
                     }
                 });
-                const code = await this.deps.host.exec(chat.container, chatScript(engine, chat.messages > 0, !!tools, input), { ...keys, ...chatConfig(engine, tools), ...(input === 'env' ? { RUNNER_PROMPT: text } : {}) }, (chunk) => {
+                const code = await this.deps.host.exec(chat.container, chatScript(engine, chat.messages > 0, !!offered, input), { ...keys, ...chatConfig(engine, offered), ...(input === 'env' ? { RUNNER_PROMPT: text } : {}) }, (chunk) => {
                     heard = this.now();
                     tail = (tail + chunk).slice(-4000);
                     reader.push(chunk);

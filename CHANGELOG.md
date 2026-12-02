@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.1.0] - 2026-12-02
+
+### Added
+- The tools of a chat follow the client: `POST /v1/chats/<id>/messages` takes `tools` (the same shape and checks as
+  at the start of the chat), which become the tools of the chat for that message and the next ones; without `tools`
+  the chat keeps the ones it had, an empty list leaves it with none. Nothing restarts: the MCP server of the tools is
+  written again for each message. Client: `chats.send(id, { text, model, tools })`. For an assistant that stays open
+  while the person moves through the pages of an app (Agentico CR-033, runner #2).
+
 ## [2.0.3] - 2026-12-02
 
 ### Fixed

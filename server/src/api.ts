@@ -351,7 +351,7 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 ...(typeof model.variant === 'string' ? { variant: model.variant } : {}),
                 ...(typeof model.name === 'string' ? { name: model.name } : {}),
                 ...(typeof model.effort === 'string' ? { effort: model.effort } : {}),
-            }, (event) => response.write(`${JSON.stringify(event)}\n`), files).catch((error: Error) => {
+            }, (event) => response.write(`${JSON.stringify(event)}\n`), files, body.tools).catch((error: Error) => {
                 response.write(`${JSON.stringify({ type: 'error', message: error.message })}\n`);
             });
             finished = true;

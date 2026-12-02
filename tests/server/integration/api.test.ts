@@ -290,6 +290,38 @@ describe('the runner over HTTP', () => {
         expect((await call('DELETE', '/v1/chats/abcdef01', ana)).json).toEqual({ closed: true });
     });
 
+    // 2.1 (runner #2): the person moved to another page of the app, the tools of the chat follow.
+    it('a message with tools replaces the tools of the chat, one without keeps them, and they are checked as at the start', async () => {
+        const { call, tenantKey, fake, runtime } = await start();
+        const ana = { key: tenantKey, headers: { 'x-runner-user': 'ana' } };
+        const model = { provider: 'claude-code', model: 'sonnet' };
+        const offered = () => JSON.parse(JSON.parse(fake.execs.at(-1)!.env.RUNNER_MCP).mcpServers.tools.env.RUNNER_TOOLS).map((tool: { name: string }) => tool.name);
+        await call('POST', '/v1/accounts/claude-code', { ...ana, body: { token: TOKEN(1) } });
+        await call('POST', '/v1/chats', { ...ana, body: { id: 'abcdef03', tools: [{ name: 'read_theme', description: 'Reads', inputSchema: { type: 'object' } }] } });
+
+        await call('POST', '/v1/chats/abcdef03/messages', { ...ana, body: { text: 'on themes', model } });
+        expect(offered()).toEqual(['read_theme']);
+        expect(fake.execs.at(-1)!.script).toContain('--mcp-config');
+
+        await call('POST', '/v1/chats/abcdef03/messages', { ...ana, body: { text: 'on components', model, tools: [
+            { name: 'html-to-liquid', description: 'Converts', inputSchema: { type: 'object' } },
+            { name: 'bad name!', description: 'Refused', inputSchema: { type: 'object' } },
+        ] } });
+        expect(offered()).toEqual(['html-to-liquid']);
+        expect(fake.execs.at(-1)!.script).toContain('--continue');
+
+        await call('POST', '/v1/chats/abcdef03/messages', { ...ana, body: { text: 'still there', model } });
+        expect(offered()).toEqual(['html-to-liquid']);
+        // A tool no longer offered is unknown to the chat.
+        const token = JSON.parse(fake.execs.at(-1)!.env.RUNNER_MCP).mcpServers.tools.env.RUNNER_TOOLS_TOKEN;
+        await expect(runtime.tenant('acme')!.chats.callTool('abcdef03', token, 'read_theme', {})).rejects.toThrow('unknown tool');
+
+        // An empty list: no tools, no MCP server.
+        await call('POST', '/v1/chats/abcdef03/messages', { ...ana, body: { text: 'none', model, tools: [] } });
+        expect(fake.execs.at(-1)!.env.RUNNER_MCP).toBeUndefined();
+        expect(fake.execs.at(-1)!.script).not.toContain('--mcp-config');
+    });
+
     it('a call of a tool from the container reaches the client with the reply, and its answer goes back', async () => {
         const holder: { runtime?: Runtime; result?: unknown } = {};
         const ctx = await start(async (exec) => {

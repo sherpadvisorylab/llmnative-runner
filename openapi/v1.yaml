@@ -239,7 +239,7 @@ paths:
     post:
       summary: (chat) A message; the reply as NDJSON lines (ChatEvent)
       parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
-      requestBody: { content: { application/json: { schema: { type: object, properties: { text: { type: string }, model: { type: object, properties: { provider: { type: string }, model: { type: string }, variant: { type: string }, effort: { type: string } } }, attachments: { type: array } }, required: [text, model] } } } }
+      requestBody: { content: { application/json: { schema: { type: object, properties: { text: { type: string }, model: { type: object, properties: { provider: { type: string }, model: { type: string }, variant: { type: string }, effort: { type: string } } }, attachments: { type: array }, tools: { type: array, description: 'Since 2.1: the tools of the chat from this message on (same shape as at the start); absent = the ones it had' } }, required: [text, model] } } } }
       responses: { '200': { description: NDJSON, content: { application/x-ndjson: { schema: { $ref: '#/components/schemas/ChatEvent' } } } } }
   /v1/chats/{id}/calls/{call}:
     post:
