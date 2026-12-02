@@ -334,7 +334,9 @@ export class ServerChats {
             if (existing.user !== user) throw new ChatError('no-chat', 404);
             return { id };
         }
-        if (this.chats.size >= (this.deps.maxChats ?? 6)) throw new ChatError('busy', 429);
+        // Full: the person's idle chat used least lately makes room (their conversation is not lost: the client sends
+        // it again from its start); the chats of others, and one answering, never.
+        if (this.chats.size >= (this.deps.maxChats ?? 6) && !(await this.closeIdle(user))) throw new ChatError('busy', 429);
         const container = `runner-chat-${this.deps.tenant}-${id}`;
         // One left by a runner before this one (an update, a restart) under the same name: gone first, or Docker
         // refuses the new one. Its conversation is not lost: the client sends the chat again from its start.
@@ -523,6 +525,19 @@ export class ServerChats {
         await this.deps.host.remove(chat.container);
         this.deps.log('chat closed', { tenant: this.deps.tenant, chat: id });
         return true;
+    }
+
+    /**
+     * Makes room for a new chat of a person: their idle chat used least lately (not answering, no call of a tool
+     * waiting) is closed. False when they have none.
+     */
+    async closeIdle(user: string | undefined): Promise<boolean> {
+        const idle = [...this.chats.values()]
+            .filter((chat) => chat.user === user && !chat.busy && chat.calls.size === 0)
+            .sort((a, b) => a.lastActive - b.lastActive)[0];
+        if (!idle) return false;
+        this.deps.log('chat closed for room', { tenant: this.deps.tenant, chat: idle.id, ...(user ? { user } : {}) });
+        return this.close(idle.id);
     }
 
     /** Closes every chat (the tenant taken off the runner, the runner stopping). */

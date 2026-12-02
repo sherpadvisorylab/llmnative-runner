@@ -175,6 +175,19 @@ describe('the runner over HTTP', () => {
         expect(models.json.providers.find((p: { id: string }) => p.id === 'claude-code')).toMatchObject({ accounts: 1, yours: 1, tenant: 0, available: 1 });
     });
 
+    it('a full runner gives a new chat of a person the place of their idle chat used least lately, never of another', async () => {
+        const { call, tenantKey, lines } = await start();
+        const as = (user: string) => ({ key: tenantKey, headers: { 'x-runner-user': user } });
+        for (let n = 0; n < 6; n += 1) expect((await call('POST', '/v1/chats', { ...as('ana'), body: { id: `a000000${n}` } })).status).toBe(201);
+        // Bob has no chat to give: the runner is full for him.
+        expect((await call('POST', '/v1/chats', { ...as('bob'), body: { id: 'b0000000' } })).status).toBe(429);
+        // Ana's seventh closes her first.
+        expect((await call('POST', '/v1/chats', { ...as('ana'), body: { id: 'a0000006' } })).status).toBe(201);
+        expect(lines.find((line) => line.msg === 'chat closed for room')).toMatchObject({ chat: 'a0000000', user: 'ana' });
+        expect((await call('DELETE', '/v1/chats/a0000000', as('ana'))).status).toBe(404);
+        expect((await call('DELETE', '/v1/chats/a0000001', as('ana'))).json).toEqual({ closed: true });
+    });
+
     it('API keys of providers by use: kept by the runner, run by opencode with the model as opencode names it', async () => {
         const { call, tenantKey, platformKey, fake } = await start(() => ({ output: 'the answer\n' }));
         const tenant = { key: platformKey, headers: { 'x-runner-tenant': 'acme' } };

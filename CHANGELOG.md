@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.0.1] - 2026-12-02
+
+### Fixed
+- A full runner no longer refuses a new chat of a person who has idle ones: their idle chat used least lately is closed
+  to make room (`chat closed for room` in the log); never a chat of another person, nor one answering or waiting for
+  a tool. Before, every conversation of a panel left its chat open until it was idle for 30 minutes, and the seventh
+  answered `busy`.
+
 ## [2.0.0] - 2026-12-02
 
 ### Changed (breaking)

@@ -319,7 +319,8 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
             const body = await json(request);
             if (body.tools !== undefined) need(caller, 'chat:tools');
             const load = runtime.load();
-            if (load.chats >= load.maxChats && !tenant.chats.has(String(body.id ?? ''), scope.user)) throw new HttpError(429, 'busy');
+            // The runner full: a new chat of a person takes the place of their idle chat used least lately, if any.
+            if (load.chats >= load.maxChats && !tenant.chats.has(String(body.id ?? ''), scope.user) && !(await tenant.chats.closeIdle(scope.user))) throw new HttpError(429, 'busy');
             return send(response, 201, await tenant.chats.start(String(body.id ?? ''), scope.user, body.tools, labelOf(request)));
         }
         if (!id || !tenant.chats.has(id, scope.user)) throw new HttpError(404, 'no-chat');
