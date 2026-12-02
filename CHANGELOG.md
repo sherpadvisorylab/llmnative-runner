@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.0.3] - 2026-12-02
+
+### Fixed
+- A tool of the client may have a hyphen or a capital in its name, as MCP and Claude allow (`^[A-Za-z0-9_-]{1,64}$`):
+  `html-to-liquid_import` was left out of the chat in silence, and the agent could not hand the work to that subagent.
+
 ## [2.0.2] - 2026-12-02
 
 ### Fixed

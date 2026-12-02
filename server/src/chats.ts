@@ -308,7 +308,7 @@ const toolsOf = (value: unknown): ChatTool[] => {
     if (!Array.isArray(value) || value.length > 40 || JSON.stringify(value).length > 100_000) return [];
     return value.flatMap((tool) => {
         const entry = tool as Partial<ChatTool>;
-        return typeof entry?.name === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(entry.name) && typeof entry.description === 'string' && entry.inputSchema && typeof entry.inputSchema === 'object'
+        return typeof entry?.name === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(entry.name) && typeof entry.description === 'string' && entry.inputSchema && typeof entry.inputSchema === 'object'
             ? [{ name: entry.name, description: entry.description.slice(0, 2000), inputSchema: entry.inputSchema, ...(entry.endsTurn === true ? { endsTurn: true } : {}) }]
             : [];
     });

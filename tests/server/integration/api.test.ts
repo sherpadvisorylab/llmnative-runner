@@ -175,6 +175,22 @@ describe('the runner over HTTP', () => {
         expect(models.json.providers.find((p: { id: string }) => p.id === 'claude-code')).toMatchObject({ accounts: 1, yours: 1, tenant: 0, available: 1 });
     });
 
+    it('a tool of the client may have a hyphen in its name, as MCP allows (html-to-liquid_import); a bad name is left out', async () => {
+        const { call, tenantKey, fake } = await start(() => ({ output: claudeResult('ok') }));
+        const ana = { key: tenantKey, headers: { 'x-runner-user': 'ana' } };
+        await call('POST', '/v1/accounts/claude-code', { ...ana, body: { token: TOKEN(1) } });
+        const tools = [
+            { name: 'html-to-liquid_import', description: 'Converts markup', inputSchema: { type: 'object' } },
+            { name: 'bad name!', description: 'Not a name', inputSchema: { type: 'object' } },
+        ];
+        await call('POST', '/v1/chats', { ...ana, body: { id: 'abcdef10', tools } });
+        await call('POST', '/v1/chats/abcdef10/messages', { ...ana, body: { text: 'hi', model: { provider: 'claude-code', model: 'sonnet' } } });
+        const mcp = JSON.parse(fake.execs.at(-1)!.env.RUNNER_MCP);
+        const listed = JSON.stringify(mcp);
+        expect(listed).toContain('html-to-liquid_import');
+        expect(listed).not.toContain('bad name!');
+    });
+
     it('a long message (the brief of an agent) reaches the harness from a file of the container, never from a variable', async () => {
         const { call, tenantKey, fake } = await start(() => ({ output: claudeResult('ok') }));
         const ana = { key: tenantKey, headers: { 'x-runner-user': 'ana' } };
