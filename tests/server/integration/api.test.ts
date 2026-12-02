@@ -296,3 +296,92 @@ describe('the runner over HTTP', () => {
         expect((await call('GET', '/v1/info', { key: tenantKey })).status).toBe(401);
     });
 });
+
+describe('2.0: a tenant is an organization, shared by the apps that work for it', () => {
+    async function pairApp(call: Awaited<ReturnType<typeof start>>['call'], adminToken: string, app: string) {
+        const { json: code } = await call('POST', '/v1/admin/pairing', { key: adminToken });
+        return (await call('POST', '/v1/pair', { body: { code: code.code, name: app, app } })).json as { key: string; record: { id: string; app?: string; project?: string } };
+    }
+
+    it('a key of an app sees the organizations it made; another app asks, the admin grants, then both use the same accounts', async () => {
+        const { call, adminToken, lines } = await start();
+        const cms = await pairApp(call, adminToken, 'cms');
+        expect(cms.record).toMatchObject({ app: 'cms' });
+        expect(cms.record.project).toBeUndefined();
+        const made = await call('POST', '/v1/platform/tenants', { key: cms.key, body: { id: 'globex', name: 'Globex' } });
+        expect(made.status).toBe(201);
+        expect(made.json.tenant.platforms).toEqual([cms.record.id]);
+
+        // Another app does not see it, and asking to make it leaves a request for the admin.
+        const playbook = await pairApp(call, adminToken, 'playbook');
+        expect((await call('GET', '/v1/platform/tenants', { key: playbook.key })).json.tenants).toEqual([]);
+        const asked = await call('POST', '/v1/platform/tenants', { key: playbook.key, body: { id: 'globex' } });
+        expect(asked.status).toBe(409);
+        expect(asked.json.error).toBe('needs-grant');
+        // Asking again: the same request, not a second one.
+        expect((await call('POST', '/v1/platform/tenants', { key: playbook.key, body: { id: 'globex' } })).json.grant).toBe(asked.json.grant);
+        expect((await call('GET', '/v1/accounts', { key: playbook.key, headers: { 'x-runner-tenant': 'globex' } })).status).toBe(404);
+        const grants = (await call('GET', '/v1/admin/grants', { key: adminToken })).json.grants;
+        expect(grants).toEqual([expect.objectContaining({ tenant: 'globex', key: playbook.record.id, keyName: 'playbook', app: 'playbook' })]);
+        expect((await call('GET', '/v1/admin/grants', { key: playbook.key })).status).toBe(403);
+        await call('POST', `/v1/admin/grants/${asked.json.grant}/approve`, { key: adminToken });
+        expect((await call('GET', '/v1/admin/grants', { key: adminToken })).json.grants).toEqual([]);
+
+        // Granted: a key of its own for the tenant, and the accounts of the organization serve both apps.
+        const own = (await call('POST', '/v1/platform/tenants/globex/keys', { key: playbook.key, body: { name: 'playbook', permissions: ['complete', 'accounts', 'act-as-user'] } })).json;
+        await call('POST', '/v1/accounts/claude-code', { key: made.json.key, headers: { 'x-runner-user': 'ana' }, body: { token: TOKEN(3) } });
+        const answer = await call('POST', '/v1/complete', { key: own.key, headers: { 'x-runner-user': 'ana', 'x-runner-app': 'playbook', 'x-runner-project': 'globex/site' }, body: { provider: 'claude-code', model: 'sonnet', prompt: 'hi' } });
+        expect(answer.status).toBe(200);
+        // The app and the project are a label of the log.
+        expect(lines.find((line) => line.msg === 'completion')).toMatchObject({ tenant: 'globex', app: 'playbook', project: 'globex/site' });
+        expect((await call('POST', '/v1/complete', { key: own.key, headers: { 'x-runner-project': '../etc' }, body: { provider: 'claude-code', model: 'sonnet', prompt: 'hi' } })).status).toBe(400);
+
+        // The admin takes it away: the app no longer sees it; a platform key revoked leaves no tenant seeing it.
+        await call('DELETE', `/v1/admin/tenants/globex/platforms/${playbook.record.id}`, { key: adminToken });
+        expect((await call('GET', '/v1/platform/tenants', { key: playbook.key })).json.tenants).toEqual([]);
+        await call('DELETE', `/v1/platform/keys/${cms.record.id}`, { key: cms.key });
+        expect((await call('GET', '/v1/platform/status', { key: adminToken })).json.tenants.find((t: { id: string }) => t.id === 'globex').platforms).toBeUndefined();
+    });
+
+    it('migrates the tenants of the apps before 2.0 to their organizations, merging the accounts of the same one', async () => {
+        const { call, adminToken, runtime } = await start();
+        const { json: code1 } = await call('POST', '/v1/admin/pairing', { key: adminToken });
+        const crm = (await call('POST', '/v1/pair', { body: { code: code1.code, name: 'crm', project: 'crm' } })).json;
+        const { json: code2 } = await call('POST', '/v1/admin/pairing', { key: adminToken });
+        const cms = (await call('POST', '/v1/pair', { body: { code: code2.code, name: 'cms', project: 'cms' } })).json;
+        const crmGlobex = (await call('POST', '/v1/platform/tenants', { key: crm.key, body: { id: 'crm-globex' } })).json;
+        const cmsGlobex = (await call('POST', '/v1/platform/tenants', { key: cms.key, body: { id: 'cms-globex' } })).json;
+        await call('POST', '/v1/platform/tenants', { key: crm.key, body: { id: 'crm' } });
+        // The same Claude subscription in both, one more in the CMS; a key of OpenCode Go only in the CRM.
+        await call('POST', '/v1/accounts/claude-code', { key: crm.key, headers: { 'x-runner-tenant': 'crm-globex' }, body: { token: TOKEN(1) } });
+        await call('POST', '/v1/accounts/claude-code', { key: cms.key, headers: { 'x-runner-tenant': 'cms-globex' }, body: { token: TOKEN(1) } });
+        await call('POST', '/v1/accounts/claude-code', { key: cms.key, headers: { 'x-runner-tenant': 'cms-globex' }, body: { token: TOKEN(2) } });
+        await call('POST', '/v1/accounts/opencode-go', { key: crm.key, headers: { 'x-runner-tenant': 'crm-globex' }, body: { key: 'ocg-key-12345678' } });
+
+        // A dry run changes nothing; the app itself (`crm`) needs a name.
+        const plan = (await call('POST', '/v1/admin/migrate-tenants', { key: adminToken, body: {} })).json;
+        expect(plan.applied).toBe(false);
+        expect(plan.moves).toEqual([
+            { from: 'crm-globex', to: 'globex', merge: false, platforms: [crm.record.id] },
+            { from: 'cms-globex', to: 'globex', merge: true, platforms: [cms.record.id] },
+        ]);
+        expect(plan.skipped).toEqual([{ tenant: 'crm', reason: 'needs-name' }]);
+        expect(runtime.registry.tenant('crm-globex')).toBeDefined();
+        expect((await call('POST', '/v1/admin/migrate-tenants', { key: crm.key, body: {} })).status).toBe(403);
+
+        const done = (await call('POST', '/v1/admin/migrate-tenants', { key: adminToken, body: { apply: true, map: { crm: 'consuletica' } } })).json;
+        expect(done.applied).toBe(true);
+        expect(runtime.registry.tenants().map((t) => t.id).sort()).toEqual(['acme', 'consuletica', 'globex']);
+        // The keys of the tenants follow it; the platform keys are keys of their app and see what they saw.
+        expect((await call('GET', '/v1/info', { key: cmsGlobex.key })).json.tenant).toBe('globex');
+        expect((await call('GET', '/v1/info', { key: crmGlobex.key })).json.tenant).toBe('globex');
+        const keys = (await call('GET', '/v1/platform/keys', { key: adminToken })).json.keys;
+        expect(keys.find((k: { id: string }) => k.id === crm.record.id)).toMatchObject({ app: 'crm' });
+        expect((await call('GET', '/v1/platform/tenants', { key: crm.key })).json.tenants.map((t: { id: string }) => t.id).sort()).toEqual(['consuletica', 'globex']);
+        expect((await call('GET', '/v1/platform/tenants', { key: cms.key })).json.tenants.map((t: { id: string }) => t.id)).toEqual(['globex']);
+        // The accounts joined: the same subscription once, the others kept.
+        const accounts = (await call('GET', '/v1/accounts', { key: adminToken, headers: { 'x-runner-tenant': 'globex' } })).json.accounts;
+        expect(accounts.filter((a: { provider: string }) => a.provider === 'claude-code')).toHaveLength(2);
+        expect(accounts.filter((a: { provider: string }) => a.provider === 'opencode-go')).toHaveLength(1);
+    });
+});

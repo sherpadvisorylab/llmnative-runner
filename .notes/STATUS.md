@@ -2,6 +2,7 @@
 
 | Versione | Stato | Note |
 |---|---|---|
+| 2.0.0 | ✅ pronta | Tenant = organizzazione (issue #1, fase 1 del riordino di Agentico): chiavi di piattaforma per app che vedono le organizzazioni che creano o che l'admin concede; etichette app e progetto sui lanci; migrazione da `<app>-<org>` con unione degli account. |
 | 1.0.0 | 🔄 in rilascio | Estratto da Playbook 0.53.0 (storia mantenuta). API v1, account per persona, installer, console, pacchetto. |
 
 ## Da fare dopo la 1.0.0

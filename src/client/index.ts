@@ -27,14 +27,41 @@ export type RunnerModels = {
     providers: Array<{ id: RunnerProvider; kind: 'subscription' | 'usage'; models: string[]; accounts: number; available: number; yours: number; tenant: number }>;
 };
 
-export type RunnerTenant = { id: string; name: string; createdAt: string; usersWithAccounts?: number };
-export type RunnerKey = { id: string; kind: 'platform' | 'project'; tenant?: string; /** Platform keys: the project whose tenants (`<project>`, `<project>-…`) it owns. */ project?: string; name: string; permissions: RunnerPermission[]; createdAt: string; expiresAt: string | null };
+/** A tenant: an organization (2.0), shared by the apps that work for it. `platforms`: the platform keys that see it. */
+export type RunnerTenant = { id: string; name: string; createdAt: string; usersWithAccounts?: number; platforms?: string[] };
+export type RunnerKey = {
+    id: string;
+    kind: 'platform' | 'project';
+    tenant?: string;
+    /** Platform keys (2.0): the app that connected with it; it sees the tenants it made and those granted to it. */
+    app?: string;
+    /** Platform keys before 2.0: the project whose tenants (`<project>`, `<project>-…`) it owns. */
+    project?: string;
+    name: string;
+    permissions: RunnerPermission[];
+    createdAt: string;
+    expiresAt: string | null;
+};
+/** An app asked for an organization another app made: the admin grants it in the console, or not. */
+export type RunnerGrantRequest = { id: string; tenant: string; key: string; keyName: string; app?: string; createdAt: string };
+/** The 2.0 migration of the tenants: what moves (`<app>-<org>` → `<org>`), what stays and why. */
+export type RunnerTenantMigration = {
+    applied: boolean;
+    moves: Array<{ from: string; to: string; merge: boolean; platforms: string[] }>;
+    skipped: Array<{ tenant: string; reason: 'needs-name' | 'invalid' | 'same' }>;
+    keys: string[];
+};
+/** Who a platform key is for: an app (2.0), or, as a string, the project of the keys before 2.0. */
+export type RunnerPlatformScope = string | { app?: string; project?: string };
+const scopeOf = (scope?: RunnerPlatformScope) => (typeof scope === 'string' ? { project: scope } : { ...(scope?.app ? { app: scope.app } : {}), ...(scope?.project ? { project: scope.project } : {}) });
 
 export type RunnerStatus = {
     version: string;
     agentImage: string;
     url?: string;
-    /** The project of the platform key asking: the tenants listed are its own only. */
+    /** The app of the platform key asking (2.0): the tenants listed are those it sees. */
+    app?: string;
+    /** The project of the platform key asking, before 2.0. */
     project?: string;
     load: { chats: number; answering: number; completions: number; maxChats: number };
     machine: { totalBytes: number; availableBytes: number; cpus: number };
@@ -44,7 +71,7 @@ export type RunnerStatus = {
 /** A pairing request made by a platform: `request` is its secret (keep it in the backend), `code` is shown on both sides. */
 export type RunnerPairingRequest = { request: string; code: string; approveUrl: string; expiresAt: string; interval: number };
 export type RunnerPairingPoll = { status: 'pending' | 'denied' | 'expired' } | { status: 'approved'; key: string; record: RunnerKey; version: string };
-export type RunnerPairingRequestView = { code: string; name: string; project?: string; from?: string; createdAt: string; expiresAt: string };
+export type RunnerPairingRequestView = { code: string; name: string; app?: string; project?: string; from?: string; createdAt: string; expiresAt: string };
 export type RunnerHealth = { ok: boolean; version: string; chats: number; answering: number; completions: number; maxChats: number };
 
 export type RunnerCompletionRequest = { provider: RunnerProvider; model: string; prompt: string; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' };
@@ -90,6 +117,9 @@ export type RunnerClientOptions = {
     tenant?: string;
     /** The person the requests are for (needs `act-as-user` with a project key). */
     user?: string;
+    /** The app and the project of completions and chats (2.0): a label in the log of the runner, never a scope. */
+    app?: string;
+    project?: string;
     fetch?: typeof fetch;
     /** More headers for each request (the session of the host, for its backend). */
     headers?: () => Record<string, string> | Promise<Record<string, string>>;
@@ -103,17 +133,19 @@ export class RunnerClient {
     }
 
     /** The same runner for another tenant or person. */
-    as(scope: { tenant?: string; user?: string }): RunnerClient {
+    as(scope: { tenant?: string; user?: string; app?: string; project?: string }): RunnerClient {
         return new RunnerClient({ ...this.options, ...scope });
     }
 
     private async headers(json: boolean): Promise<Record<string, string>> {
-        const { key, tenant, user, headers } = this.options;
+        const { key, tenant, user, app, project, headers } = this.options;
         return {
             ...(json ? { 'content-type': 'application/json' } : {}),
             ...(key ? { authorization: `Bearer ${key}` } : {}),
             ...(tenant ? { 'x-runner-tenant': tenant } : {}),
             ...(user ? { 'x-runner-user': user } : {}),
+            ...(app ? { 'x-runner-app': app } : {}),
+            ...(project ? { 'x-runner-project': project } : {}),
             ...(await headers?.()),
         };
     }
@@ -147,17 +179,20 @@ export class RunnerClient {
     }
 
     /** A pairing code (printed by the installer) → a platform key, seen once. */
-    /** `project`: the platform key owns only the tenants of that project (`<project>`, `<project>-…`). */
-    pair(code: string, name?: string, project?: string): Promise<{ key: string; record: RunnerKey; version: string }> {
-        return this.request('POST', '/v1/pair', { code, ...(name ? { name } : {}), ...(project ? { project } : {}) });
+    /**
+     * `{ app }` (2.0): the platform key sees the organizations it makes and those the admin grants it. A string: the
+     * project of the keys before 2.0, owning `<project>` and `<project>-…`.
+     */
+    pair(code: string, name?: string, scope?: RunnerPlatformScope): Promise<{ key: string; record: RunnerKey; version: string }> {
+        return this.request('POST', '/v1/pair', { code, ...(name ? { name } : {}), ...scopeOf(scope) });
     }
 
     /**
      * Asks to connect (device flow): the admin of the runner approves it in the console at `approveUrl`, where the
      * same `code` is shown; meanwhile `pollPairing(request)` every `interval` seconds, until it gives the key.
      */
-    requestPairing(name: string, project?: string): Promise<RunnerPairingRequest> {
-        return this.request('POST', '/v1/pair/requests', { name, ...(project ? { project } : {}) });
+    requestPairing(name: string, scope?: RunnerPlatformScope): Promise<RunnerPairingRequest> {
+        return this.request('POST', '/v1/pair/requests', { name, ...scopeOf(scope) });
     }
 
     pollPairing(request: string): Promise<RunnerPairingPoll> {
@@ -181,7 +216,26 @@ export class RunnerClient {
         return (await this.request<{ request: RunnerPairingRequestView }>('POST', `/v1/admin/pairing/requests/${encodeURIComponent(code)}/${approve ? 'approve' : 'deny'}`)).request;
     }
 
-    /** The project of a platform key (null: every tenant, as keys made before 1.2). */
+    /** The apps waiting for an organization another app made. */
+    async grantRequests(): Promise<RunnerGrantRequest[]> {
+        return (await this.request<{ grants: RunnerGrantRequest[] }>('GET', '/v1/admin/grants')).grants;
+    }
+
+    async answerGrant(id: string, approve: boolean): Promise<RunnerGrantRequest> {
+        return (await this.request<{ grant: RunnerGrantRequest }>('POST', `/v1/admin/grants/${encodeURIComponent(id)}/${approve ? 'approve' : 'deny'}`)).grant;
+    }
+
+    /** A platform key sees a tenant, or (`allow: false`) no longer. */
+    async grantTenant(tenant: string, key: string, allow = true): Promise<RunnerTenant> {
+        return (await this.request<{ tenant: RunnerTenant }>(allow ? 'PUT' : 'DELETE', `/v1/admin/tenants/${encodeURIComponent(tenant)}/platforms/${encodeURIComponent(key)}`)).tenant;
+    }
+
+    /** The 2.0 migration of the tenants (`<app>-<org>` → `<org>`): a dry run unless `apply`; `map` names the others. */
+    migrateTenants(options: { apply?: boolean; map?: Record<string, string> } = {}): Promise<RunnerTenantMigration> {
+        return this.request('POST', '/v1/admin/migrate-tenants', options);
+    }
+
+    /** The project of a platform key before 2.0 (null: every tenant, as keys made before 1.2). */
     async setKeyProject(id: string, project: string | null): Promise<RunnerKey> {
         return (await this.request<{ record: RunnerKey }>('PUT', `/v1/admin/keys/${encodeURIComponent(id)}/project`, { project })).record;
     }
@@ -190,7 +244,10 @@ export class RunnerClient {
     readonly platform = {
         status: (): Promise<RunnerStatus> => this.request('GET', '/v1/platform/status'),
         tenants: async (): Promise<RunnerTenant[]> => (await this.request<{ tenants: RunnerTenant[] }>('GET', '/v1/platform/tenants')).tenants,
-        /** A tenant, with its first project key unless `key: false` (seen once: keep it in the backend). */
+        /**
+         * A tenant, with its first project key unless `key: false` (seen once: keep it in the backend). An organization
+         * another app made answers RunnerError `needs-grant` (409): the admin of the runner grants it in the console.
+         */
         createTenant: (id: string, options: { name?: string; key?: boolean; keyPermissions?: RunnerPermission[] } = {}): Promise<{ tenant: RunnerTenant; key?: string; keyRecord?: RunnerKey }> =>
             this.request('POST', '/v1/platform/tenants', { id, ...options }),
         removeTenant: async (id: string): Promise<boolean> => (await this.request<{ removed: boolean }>('DELETE', `/v1/platform/tenants/${encodeURIComponent(id)}`)).removed,
@@ -293,6 +350,9 @@ export type RunnerProxyTarget = {
     tenant?: string;
     /** The signed-in person, verified by the host. */
     user: string;
+    /** The app and the project the person works in: labels in the log of the runner. */
+    app?: string;
+    project?: string;
 };
 
 /**
@@ -307,6 +367,8 @@ export async function forwardToRunner(request: Request, path: string, target: Ru
         authorization: `Bearer ${target.key}`,
         'x-runner-user': target.user,
         ...(target.tenant ? { 'x-runner-tenant': target.tenant } : {}),
+        ...(target.app ? { 'x-runner-app': target.app } : {}),
+        ...(target.project ? { 'x-runner-project': target.project } : {}),
     };
     const type = request.headers.get('content-type');
     if (type) headers['content-type'] = type;

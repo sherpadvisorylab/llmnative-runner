@@ -165,7 +165,7 @@ export class ServerCompletions {
         return this.running;
     }
 
-    async complete(request: CompletionRequest, who: { key: string; user?: string }): Promise<CompletionAnswer> {
+    async complete(request: CompletionRequest, who: { key: string; user?: string; label?: { app?: string; project?: string } }): Promise<CompletionAnswer> {
         const { env, accounts } = this.deps.keys(who.user);
         const all = connectedAccounts(env, accounts)[request.provider] ?? [];
         if (!all.length) throw new CompletionError('no-provider', 409);
@@ -206,7 +206,7 @@ export class ServerCompletions {
                 }).finally(() => clearTimeout(timer));
                 const seconds = Math.round((this.now() - began) / 1000);
                 // Never the prompt nor the answer nor the key: which key, which model, how it went, how long.
-                this.deps.log('completion', { tenant: this.deps.tenant, key: who.key, ...(who.user ? { user: who.user } : {}), provider: request.provider, model, seconds, code, account: account.id, ...(timedOut ? { timeout: true } : {}) });
+                this.deps.log('completion', { tenant: this.deps.tenant, key: who.key, ...(who.user ? { user: who.user } : {}), ...who.label, provider: request.provider, model, seconds, code, account: account.id, ...(timedOut ? { timeout: true } : {}) });
                 if (timedOut) throw new CompletionError('timeout', 504);
                 if (claude) {
                     const result = completionResultOf(output);

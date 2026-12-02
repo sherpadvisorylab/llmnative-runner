@@ -257,6 +257,8 @@ export function chatReader(engine: 'claude-code' | 'opencode', emit: (event: Cha
 }
 
 type Chat = {
+    /** The app and project the chat is for, as the client labelled it: for the log only. */
+    label: { app?: string; project?: string };
     id: string;
     /** The person it belongs to (none: the tenant). */
     user?: string;
@@ -325,7 +327,7 @@ export class ServerChats {
     }
 
     /** A chat of a person (or of the tenant): its container started, idle until a message. */
-    async start(id: string, user: string | undefined, tools?: unknown): Promise<{ id: string }> {
+    async start(id: string, user: string | undefined, tools?: unknown, label: { app?: string; project?: string } = {}): Promise<{ id: string }> {
         if (!CHAT_ID.test(id)) throw new ChatError('invalid', 400);
         const existing = this.chats.get(id);
         if (existing) {
@@ -340,8 +342,8 @@ export class ServerChats {
         await this.deps.host.start(container, this.deps.image, this.deps.tenant).catch(() => {
             throw new ChatError('failed', 502);
         });
-        this.chats.set(id, { id, ...(user ? { user } : {}), container, messages: 0, busy: false, lastActive: this.now(), tools: this.deps.toolsUrl ? toolsOf(tools) : [], token: randomBytes(24).toString('hex'), calls: new Map() });
-        this.deps.log('chat started', { tenant: this.deps.tenant, chat: id, ...(user ? { user } : {}) });
+        this.chats.set(id, { id, ...(user ? { user } : {}), label, container, messages: 0, busy: false, lastActive: this.now(), tools: this.deps.toolsUrl ? toolsOf(tools) : [], token: randomBytes(24).toString('hex'), calls: new Map() });
+        this.deps.log('chat started', { tenant: this.deps.tenant, chat: id, ...(user ? { user } : {}), ...label });
         return { id };
     }
 
@@ -391,7 +393,7 @@ export class ServerChats {
         const tools = chat.tools.length && this.deps.toolsUrl ? { list: chat.tools, url: this.deps.toolsUrl(chat.id), token: chat.token } : undefined;
         // Each message said in the log: where it runs, how it ended and how long it took. Never what it says.
         const began = this.now();
-        this.deps.log('chat message', { tenant: this.deps.tenant, chat: id, provider: model.provider, model: model.model, ...(effort ? { effort } : {}), ...(model.variant ? { variant: model.variant } : {}) });
+        this.deps.log('chat message', { tenant: this.deps.tenant, chat: id, ...chat.label, provider: model.provider, model: model.model, ...(effort ? { effort } : {}), ...(model.variant ? { variant: model.variant } : {}) });
         // A harness that says nothing for long, no call of the client waiting for the person, is stuck: stopped, and said.
         let heard = this.now();
         chat.stopped = undefined;
@@ -423,7 +425,7 @@ export class ServerChats {
                 if (!chat.stopped) reader.end(code, tail);
                 const until = !chat.stopped && !shown && ending?.type === 'error' ? outOfCredit(tail, this.now()) : undefined;
                 this.deps.log('chat answered', {
-                    tenant: this.deps.tenant, chat: id, code, seconds: Math.round((this.now() - began) / 1000), account: account.id,
+                    tenant: this.deps.tenant, chat: id, ...chat.label, code, seconds: Math.round((this.now() - began) / 1000), account: account.id,
                     ...(chat.stopped ? { stopped: chat.stopped } : {}),
                     ...(until ? { outOfCreditUntil: new Date(until).toISOString() } : {}),
                     ...(code !== 0 && !chat.stopped ? { tail: tail.replace(/sk-ant-[A-Za-z0-9_-]+/g, '[token]').slice(-300) } : {}),

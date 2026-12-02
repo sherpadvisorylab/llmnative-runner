@@ -6,7 +6,8 @@ import { ChatError, chatFilesOf } from './chats.ts';
 import { CompletionError, completionRequestOf, offerOf } from './completions.ts';
 import { readMachine } from './machine.ts';
 import { CLAUDE_CODE, accountKey } from './providers.ts';
-import { PERMISSIONS, RegistryError, inProject, type KeyRecord, type Permission } from './registry.ts';
+import { PERMISSIONS, PROJECT_ID, RegistryError, type KeyRecord, type Permission } from './registry.ts';
+import { migrateTenants } from './migrate.ts';
 import { sendWebResponse, toWebRequest } from './modules.ts';
 import type { Runtime } from './runtime.ts';
 
@@ -18,7 +19,10 @@ import type { Runtime } from './runtime.ts';
 //   POST /v1/admin/pairing                               (admin token) a new pairing code
 //   GET  /v1/admin/pairing/requests                      (admin token) the requests waiting
 //   POST /v1/admin/pairing/requests/<code>/approve|deny  (admin token) the answer
-//   PUT  /v1/admin/keys/<id>/project                     (admin token) the project of a platform key (null: every tenant)
+//   PUT  /v1/admin/keys/<id>/project                     (admin token) the project of a platform key before 2.0 (null: every tenant)
+//   GET  /v1/admin/grants, POST …/<id>/approve|deny      (admin token) apps asking for an organization another app made
+//   PUT|DELETE /v1/admin/tenants/<id>/platforms/<key>    (admin token) a platform key sees a tenant, or no longer
+//   POST /v1/admin/migrate-tenants                       (admin token) 2.0: `<app>-<org>` → `<org>` (`apply`, `map`)
 //   GET  /v1/platform/status                             (platform) version, load, machine, tenants
 //   GET|POST /v1/platform/tenants, DELETE …/<id>         (platform) tenants
 //   GET|POST /v1/platform/tenants/<id>/keys, DELETE …/<key>  (platform) project keys of a tenant
@@ -33,7 +37,10 @@ import type { Runtime } from './runtime.ts';
 //   ANY  /v1/modules/<name>/…                            a module of the image, for one tenant (modules.ts)
 //   ANY  /hooks/<name>/…                                 a public route of a module (a webhook)
 // The tenant of a project key is its own; a platform key (or the admin token) names one with `X-Runner-Tenant`.
-// A platform key of a project sees, makes and names only the tenants of its project (`<project>`, `<project>-…`):
+// A tenant is an organization (2.0). A platform key of an app sees the tenants it made and those granted to it;
+// asking to make one that is there, made by another app, answers 409 `needs-grant` and leaves a request for the admin.
+// `X-Runner-App` and `X-Runner-Project` label a completion or a chat: they go to the log, they never choose accounts.
+// Before 2.0 a platform key of a project saw, made and named only the tenants of its project (`<project>`, `<project>-…`):
 // any other is answered as missing.
 // The person: `X-Runner-User`, with the permission `act-as-user` for a project key. Errors: `{ error }` with
 // 400 invalid, 401 bad token|expired, 403 forbidden, 404 not found, 409 no-provider|no-credit, 429 busy, 502, 504.
@@ -43,6 +50,8 @@ const MAX_COMPLETION = 1024 * 1024;
 /** A message of a chat with its files (15 MB at most, in base64). */
 const MAX_CHAT_MESSAGE = 25 * 1024 * 1024;
 
+/** A project as an app names it in a label (a site, a repository): never a path the runner reads. */
+const PROJECT_LABEL = /^[A-Za-z0-9][A-Za-z0-9._\/-]{0,127}$/;
 type Caller = { kind: 'admin' } | { kind: 'platform'; key: KeyRecord } | { kind: 'project'; key: KeyRecord };
 
 class HttpError extends Error {
@@ -123,11 +132,20 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
         if (caller.kind === 'project') throw new HttpError(403, 'forbidden');
     };
 
-    /** Whether the caller may see a tenant: the admin and project-less platform keys every one, a project key its own. */
+    /** Whether the caller may see a tenant: the admin every one, a project key its own, a platform key those it sees. */
     const owns = (caller: Caller, tenant: string) => {
         if (caller.kind === 'admin') return true;
         if (caller.kind === 'project') return caller.key.tenant === tenant;
-        return !caller.key.project || inProject(caller.key.project, tenant);
+        return runtime.registry.sees(caller.key, tenant);
+    };
+
+    /** The app and project a completion or a chat is for: a label of the log. */
+    const labelOf = (request: IncomingMessage): { app?: string; project?: string } => {
+        const app = header(request, 'x-runner-app');
+        const project = header(request, 'x-runner-project');
+        if (app !== undefined && !PROJECT_ID.test(app)) throw new HttpError(400, 'invalid app');
+        if (project !== undefined && !PROJECT_LABEL.test(project)) throw new HttpError(400, 'invalid project');
+        return { ...(app ? { app } : {}), ...(project ? { project } : {}) };
     };
     const tenantsOf = (caller: Caller) => runtime.registry.tenants().filter((tenant) => owns(caller, tenant.id));
 
@@ -160,6 +178,7 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 ...(runtime.config.publicUrl ? { url: runtime.config.publicUrl } : {}),
                 load: runtime.load(),
                 machine: await readMachine(),
+                ...(caller.kind === 'platform' && caller.key.app ? { app: caller.key.app } : {}),
                 ...(caller.kind === 'platform' && caller.key.project ? { project: caller.key.project } : {}),
                 tenants: tenantsOf(caller).map((tenant) => ({ ...tenant, usersWithAccounts: runtime.usersWithAccounts(tenant.id) })),
             });
@@ -169,8 +188,17 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
             if (id && !owns(caller, id)) throw new HttpError(404, sub === 'keys' ? 'no-tenant' : 'not found');
             if (!id && request.method === 'POST') {
                 const body = await json(request);
-                if (!owns(caller, String(body.id ?? ''))) throw new HttpError(403, 'outside project');
-                const tenant = runtime.registry.createTenant(String(body.id ?? ''), typeof body.name === 'string' ? body.name : undefined);
+                const wanted = String(body.id ?? '');
+                const existing = runtime.registry.tenant(wanted);
+                if (existing && caller.kind === 'platform' && !owns(caller, wanted)) {
+                    // An organization another app made: the admin of the runner grants it, or not.
+                    const grant = runtime.registry.requestGrant(wanted, caller.key);
+                    log('grant requested', { tenant: wanted, key: caller.key.id });
+                    return send(response, 409, { error: 'needs-grant', grant: grant.id });
+                }
+                // A platform key of a project before 2.0 makes only tenants of its project, as it did.
+                if (caller.kind === 'platform' && !caller.key.app && caller.key.project && !existing && !(wanted === caller.key.project || wanted.startsWith(`${caller.key.project}-`))) throw new HttpError(403, 'outside project');
+                const tenant = runtime.registry.createTenant(wanted, typeof body.name === 'string' ? body.name : undefined, caller.kind === 'platform' && (caller.key.app || caller.key.project) ? caller.key.id : undefined);
                 // Its first key, when asked: what a platform gives the backend of that tenant.
                 const permissions = Array.isArray(body.keyPermissions) ? body.keyPermissions.map(String) as Permission[] : undefined;
                 const made = body.key === false ? undefined : runtime.registry.createKey({ kind: 'project', tenant: tenant.id, name: 'default', permissions: permissions ?? ['complete', 'chat', 'chat:tools', 'accounts', 'act-as-user'] });
@@ -204,9 +232,10 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
             }
         }
         if (what === 'keys') {
-            // A platform key of a project sees only the platform keys of its project; one without, all of them.
+            // A platform key of an app (or of a project, before 2.0) sees only the platform keys of it; one without, all of them.
+            const app = caller.kind === 'platform' ? caller.key.app : undefined;
             const project = caller.kind === 'platform' ? caller.key.project : undefined;
-            const visible = runtime.registry.keys({ kind: 'platform', ...(project ? { project } : {}) });
+            const visible = runtime.registry.keys({ kind: 'platform', ...(app ? { app } : project ? { project } : {}) });
             if (!id && request.method === 'GET') return send(response, 200, { keys: visible });
             if (id && request.method === 'DELETE') {
                 const removed = visible.some((key) => key.id === id) && runtime.registry.revokeKey(id);
@@ -291,7 +320,7 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
             if (body.tools !== undefined) need(caller, 'chat:tools');
             const load = runtime.load();
             if (load.chats >= load.maxChats && !tenant.chats.has(String(body.id ?? ''), scope.user)) throw new HttpError(429, 'busy');
-            return send(response, 201, await tenant.chats.start(String(body.id ?? ''), scope.user, body.tools));
+            return send(response, 201, await tenant.chats.start(String(body.id ?? ''), scope.user, body.tools, labelOf(request)));
         }
         if (!id || !tenant.chats.has(id, scope.user)) throw new HttpError(404, 'no-chat');
         if (!action && request.method === 'DELETE') return send(response, 200, { closed: await tenant.chats.close(id) });
@@ -358,7 +387,7 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
             if (origin && options.corsOrigins?.includes(origin)) {
                 response.setHeader('access-control-allow-origin', origin);
                 response.setHeader('vary', 'origin');
-                response.setHeader('access-control-allow-headers', 'authorization, content-type, x-runner-tenant, x-runner-user');
+                response.setHeader('access-control-allow-headers', 'authorization, content-type, x-runner-tenant, x-runner-user, x-runner-app, x-runner-project');
                 response.setHeader('access-control-allow-methods', 'GET, POST, PUT, PATCH, DELETE');
                 if (request.method === 'OPTIONS') {
                     response.writeHead(204);
@@ -391,14 +420,14 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
 
             if (area === 'pair' && !rest.length && request.method === 'POST') {
                 const body = await json(request);
-                const made = runtime.registry.pair(String(body.code ?? ''), typeof body.name === 'string' ? body.name : undefined, typeof body.project === 'string' ? body.project : undefined);
-                log('paired', { key: made.record.id, name: made.record.name, ...(made.record.project ? { project: made.record.project } : {}) });
+                const made = runtime.registry.pair(String(body.code ?? ''), typeof body.name === 'string' ? body.name : undefined, typeof body.project === 'string' ? body.project : undefined, typeof body.app === 'string' ? body.app : undefined);
+                log('paired', { key: made.record.id, name: made.record.name, ...(made.record.app ? { app: made.record.app } : {}), ...(made.record.project ? { project: made.record.project } : {}) });
                 return send(response, 200, { key: made.key, record: made.record, version: runtime.config.version });
             }
             if (area === 'pair' && rest[0] === 'requests' && rest.length === 1 && request.method === 'POST') {
                 const body = await json(request);
                 const forwarded = header(request, 'x-forwarded-for')?.split(',')[0]?.trim();
-                const made = runtime.registry.requestPairing(typeof body.name === 'string' ? body.name : '', forwarded || request.socket.remoteAddress || undefined, typeof body.project === 'string' ? body.project : undefined);
+                const made = runtime.registry.requestPairing(typeof body.name === 'string' ? body.name : '', forwarded || request.socket.remoteAddress || undefined, typeof body.project === 'string' ? body.project : undefined, typeof body.app === 'string' ? body.app : undefined);
                 const base = runtime.config.publicUrl ?? `https://${header(request, 'host') ?? 'localhost'}`;
                 log('pairing requested', { from: forwarded || request.socket.remoteAddress });
                 return send(response, 201, { ...made, approveUrl: `${base}/console/?approve=${encodeURIComponent(made.code)}`, interval: 2 });
@@ -436,6 +465,24 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                     const answered = runtime.registry.answerPairing(rest[2], rest[3] === 'approve');
                     log(rest[3] === 'approve' ? 'pairing approved' : 'pairing denied', { name: answered.name, ...(answered.project ? { project: answered.project } : {}) });
                     return send(response, 200, { request: answered });
+                }
+                if (rest[0] === 'grants' && rest.length === 1 && request.method === 'GET') return send(response, 200, { grants: runtime.registry.grantRequests() });
+                if (rest[0] === 'grants' && rest.length === 3 && (rest[2] === 'approve' || rest[2] === 'deny') && request.method === 'POST') {
+                    const answered = runtime.registry.answerGrant(rest[1], rest[2] === 'approve');
+                    log(rest[2] === 'approve' ? 'grant approved' : 'grant denied', { tenant: answered.tenant, key: answered.key });
+                    return send(response, 200, { grant: answered });
+                }
+                if (rest[0] === 'tenants' && rest.length === 4 && rest[2] === 'platforms' && (request.method === 'PUT' || request.method === 'DELETE')) {
+                    const tenant = runtime.registry.grant(rest[1], rest[3], request.method === 'PUT');
+                    log(request.method === 'PUT' ? 'tenant granted' : 'tenant ungranted', { tenant: tenant.id, key: rest[3] });
+                    return send(response, 200, { tenant });
+                }
+                if (rest[0] === 'migrate-tenants' && rest.length === 1 && request.method === 'POST') {
+                    const body = await json(request);
+                    const map = body.map && typeof body.map === 'object' ? Object.fromEntries(Object.entries(body.map as Record<string, unknown>).map(([from, to]) => [from, String(to)])) : {};
+                    const plan = await migrateTenants(runtime, { apply: body.apply === true, map });
+                    log(body.apply === true ? 'tenants migrated' : 'tenants migration planned', { moves: plan.moves.length, skipped: plan.skipped.length });
+                    return send(response, 200, plan);
                 }
                 if (rest[0] === 'keys' && rest.length === 3 && rest[2] === 'project' && request.method === 'PUT') {
                     const body = await json(request);
@@ -483,7 +530,7 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 need(caller, 'complete');
                 const completion = completionRequestOf(await json(request, MAX_COMPLETION));
                 if (!completion) throw new HttpError(400, 'invalid');
-                return send(response, 200, await runtime.tenant(scope.tenant)!.completions.complete(completion, { key: keyName(caller), ...(scope.user ? { user: scope.user } : {}) }));
+                return send(response, 200, await runtime.tenant(scope.tenant)!.completions.complete(completion, { key: keyName(caller), ...(scope.user ? { user: scope.user } : {}), label: labelOf(request) }));
             }
             if (area === 'chats') return await chats(request, response, caller, rest);
             throw new HttpError(404, 'not found');

@@ -111,6 +111,13 @@ export class Runtime {
         return this.registry.removeTenant(id);
     }
 
+    /** Lets a tenant go from memory (its chats closed), keeping it in the registry and on disk: before it moves. */
+    async release(id: string): Promise<void> {
+        await this.tenants.get(id)?.chats.closeAll();
+        this.tenants.delete(id);
+        this.accounts.forget(id);
+    }
+
     /** How busy the runner is, every tenant together. */
     load() {
         const all = [...this.tenants.values()];

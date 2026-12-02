@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { ActionButton, Alert, Badge, Card, Code, DescriptionList, Form, LoadingButton, ModalYesNo, String as TextInput } from '@llmnative/react';
-import { RunnerError, type RunnerClient, type RunnerKey, type RunnerPairingRequestView, type RunnerStatus, type RunnerTenant } from '../client';
+import { RunnerError, type RunnerClient, type RunnerGrantRequest, type RunnerKey, type RunnerPairingRequestView, type RunnerStatus, type RunnerTenant } from '../client';
 import { RunnerAccounts } from './RunnerAccounts';
 import { fill, textsFor, type RunnerUiTexts } from './texts';
 
@@ -42,6 +42,7 @@ export function RunnerConsole({ client, locale, texts, onSignOut, approve }: Run
             </div>
             {error && <Alert variant="danger">{error}</Alert>}
             <PairingRequests client={client} t={t} approve={approve} onAnswered={load} />
+            <GrantRequests client={client} t={t} onAnswered={load} />
             <Card title={t.consoleStatus} loading={!status && !error} loaderMinHeight={100}>
                 {status && (
                     <DescriptionList items={[
@@ -110,6 +111,17 @@ function Platforms({ client, t }: { client: RunnerClient; t: RunnerUiTexts }) {
                 {keys && !keys.length && <p className="text-sm text-muted-foreground">{t.consolePlatformsEmpty}</p>}
                 {keys?.map((key) => {
                     const value = projects[key.id] ?? key.project ?? '';
+                    if (key.app) {
+                        return (
+                            <div key={key.id} className="flex flex-wrap items-center gap-2 rounded-md border border-border p-3">
+                                <div className="flex flex-1 flex-col gap-1">
+                                    <span className="font-medium">{key.name}</span>
+                                    <span className="text-xs text-muted-foreground">{when(key.createdAt)} · {fill(t.consolePlatformApp, { app: key.app })}</span>
+                                </div>
+                                <ActionButton icon="trash" label={t.consoleRevoke} variant="outline-danger" onClick={() => setRemoving(key)} />
+                            </div>
+                        );
+                    }
                     return (
                         <Form key={key.id} appearance="empty" showNotice={false} onSubmit={() => false}>
                             <div className="grid gap-2 rounded-md border border-border p-3 sm:grid-cols-[1fr_12rem_auto] sm:items-end">
@@ -158,11 +170,14 @@ function TenantRow({ client, tenant, t, locale, onKey, onChange }: { client: Run
     const [open, setOpen] = useState(false);
     const [keys, setKeys] = useState<RunnerKey[] | null>(null);
     const [removing, setRemoving] = useState(false);
+    const [platformNames, setPlatformNames] = useState<Record<string, string>>({});
     const scoped = useMemo(() => client.as({ tenant: tenant.id }), [client, tenant.id]);
     const loadKeys = useCallback(async () => setKeys(await client.platform.keys(tenant.id)), [client, tenant.id]);
     useEffect(() => {
-        if (open) void loadKeys();
-    }, [open, loadKeys]);
+        if (!open) return;
+        void loadKeys();
+        if (tenant.platforms?.length) void client.platform.platformKeys().then((all) => setPlatformNames(Object.fromEntries(all.map((key) => [key.id, key.app ? `${key.name} (${key.app})` : key.name])))).catch(() => undefined);
+    }, [open, loadKeys, client, tenant.platforms]);
     return (
         <div className="rounded-md border border-border p-3">
             <div className="flex flex-wrap items-center gap-2">
@@ -172,6 +187,13 @@ function TenantRow({ client, tenant, t, locale, onKey, onChange }: { client: Run
             </div>
             {open && (
                 <div className="mt-3 flex flex-col gap-3">
+                    <h4 className="text-sm font-semibold">{t.consoleTenantPlatforms}</h4>
+                    {tenant.platforms?.length ? tenant.platforms.map((id) => (
+                        <div key={id} className="flex flex-wrap items-center gap-2 text-sm">
+                            <span className="flex-1">{platformNames[id] ?? id}</span>
+                            <ActionButton label={t.consoleUngrant} variant="outline-danger" onClick={async () => { await client.grantTenant(tenant.id, id, false); await onChange(); }} />
+                        </div>
+                    )) : <p className="text-sm text-muted-foreground">{t.consoleTenantPlatformsNone}</p>}
                     <h4 className="text-sm font-semibold">{t.consoleKeys}</h4>
                     {keys?.map((key) => (
                         <div key={key.id} className="flex flex-wrap items-center gap-2 text-sm">
@@ -236,7 +258,51 @@ function PairingRequests({ client, t, approve, onAnswered }: { client: RunnerCli
                             {match && <Badge variant="primary">{t.consoleRequestMatch}</Badge>}
                             <div className="font-mono text-2xl font-semibold tracking-widest">{request.code}</div>
                             <p className="text-sm">{fill(t.consoleRequestFrom, { name: request.name, from: request.from ?? '?', at: when(request.createdAt) })}</p>
-                            <p className="text-sm text-muted-foreground">{request.project ? fill(t.consoleRequestProject, { project: request.project }) : t.consoleRequestAll}</p>
+                            <p className="text-sm text-muted-foreground">{request.app ? fill(t.consoleRequestApp, { app: request.app }) : request.project ? fill(t.consoleRequestProject, { project: request.project }) : t.consoleRequestAll}</p>
+                            <div className="flex flex-wrap gap-2">
+                                <LoadingButton label={t.consoleApprove} variant="primary" onClick={() => answer(true)} />
+                                <LoadingButton label={t.consoleDeny} variant="outline-danger" onClick={() => answer(false)} />
+                            </div>
+                        </div>
+                    );
+                })}
+            </div>
+        </Card>
+    );
+}
+
+/** The apps asking for an organization another app made on this runner: grant it, or not. */
+function GrantRequests({ client, t, onAnswered }: { client: RunnerClient; t: RunnerUiTexts; onAnswered: () => Promise<void> }) {
+    const [grants, setGrants] = useState<RunnerGrantRequest[]>([]);
+    const [notice, setNotice] = useState<{ variant: 'success' | 'info'; text: string } | null>(null);
+    const load = useCallback(async () => {
+        try {
+            setGrants(await client.grantRequests());
+        } catch {
+            setGrants([]);
+        }
+    }, [client]);
+    useEffect(() => {
+        void load();
+        const timer = setInterval(() => void load(), 5000);
+        return () => clearInterval(timer);
+    }, [load]);
+    if (!grants.length && !notice) return null;
+    return (
+        <Card title={t.consoleGrants}>
+            <div className="flex flex-col gap-3">
+                <p className="text-sm text-muted-foreground">{t.consoleGrantsHint}</p>
+                {notice && <Alert variant={notice.variant}>{notice.text}</Alert>}
+                {grants.map((grant) => {
+                    const answer = async (yes: boolean) => {
+                        await client.answerGrant(grant.id, yes);
+                        setNotice(yes ? { variant: 'success', text: fill(t.consoleGrantApproved, { name: grant.keyName, tenant: grant.tenant }) } : { variant: 'info', text: t.consoleGrantDenied });
+                        await load();
+                        await onAnswered();
+                    };
+                    return (
+                        <div key={grant.id} className="flex flex-col gap-2 rounded-md border border-border p-3">
+                            <p className="text-sm">{fill(t.consoleGrantFrom, { name: grant.keyName, app: grant.app ?? '?', tenant: grant.tenant, at: when(grant.createdAt) })}</p>
                             <div className="flex flex-wrap gap-2">
                                 <LoadingButton label={t.consoleApprove} variant="primary" onClick={() => answer(true)} />
                                 <LoadingButton label={t.consoleDeny} variant="outline-danger" onClick={() => answer(false)} />

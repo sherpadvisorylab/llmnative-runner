@@ -49,8 +49,17 @@ checks that the code is the same and approves; the platform gets its platform ke
 | Key | Who has it | What it does |
 |---|---|---|
 | admin token | the machine (`/data/admin-token`) | the console; pairing codes |
-| platform key `rk_platform_…` | the backend of a platform, from a pairing code or an approved request | tenants and their keys; acts for any tenant with `X-Runner-Tenant` |
+| platform key `rk_platform_…` | the backend of an app, from a pairing code or an approved request | the tenants it made or was granted, and their keys; acts for them with `X-Runner-Tenant` |
 | project key `rk_…` | the backend of a tenant | `complete`, `chat`, `chat:tools`, `accounts`, `accounts:tenant`, `act-as-user`, `keys` |
+
+A tenant is an organization (2.0): the apps of a suite that work for the same organization share its tenant and its
+accounts. A platform key is paired for an app (`client.pair(code, name, { app })`) and sees the organizations it makes;
+one that another app made is granted by the admin in the console (a request appears there when the app asks for it).
+Completions and chats carry the app and the project as a label of the log (`X-Runner-App`, `X-Runner-Project`).
+
+From 1.x: `node src/cli.ts migrate-tenants` (a dry run) shows how the tenants `<app>-<org>` become `<org>`, with the
+accounts of the same organization merged; `--apply` does it, `crm=consuletica` names the tenant of an app without
+organizations.
 
 Keys are kept as hashes. A host never puts a key in the browser of its people: its backend verifies the person and forwards with `X-Runner-User` (`forwardToRunner`).
 

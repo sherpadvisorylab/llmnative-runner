@@ -16,6 +16,17 @@ describe('RunnerClient', () => {
         expect((fetch.mock.calls[1] as unknown as [string, { headers: Record<string, string> }])[1].headers['x-runner-user']).toBe('bob');
     });
 
+    it('2.0: pairs for an app, labels completions and chats with the app and the project', async () => {
+        const fetch = vi.fn(async () => json(200, { ok: true }));
+        const client = new RunnerClient({ url: 'https://runner.test', fetch });
+        await client.pair('ABCD-EFGH', 'Studio', { app: 'playbook' });
+        await client.requestPairing('Studio', 'crm');
+        const bodies = fetch.mock.calls.map((call) => JSON.parse(String((call as unknown as [string, { body: string }])[1].body)));
+        expect(bodies).toEqual([{ code: 'ABCD-EFGH', name: 'Studio', app: 'playbook' }, { name: 'Studio', project: 'crm' }]);
+        await new RunnerClient({ url: 'https://runner.test', key: 'rk_x', app: 'cms', project: 'example.com', fetch }).models();
+        expect((fetch.mock.calls[2] as unknown as [string, { headers: Record<string, string> }])[1].headers).toMatchObject({ 'x-runner-app': 'cms', 'x-runner-project': 'example.com' });
+    });
+
     it('an error of the runner is a RunnerError with its code and reset', async () => {
         const client = new RunnerClient({ url: 'https://runner.test', fetch: async () => json(409, { error: 'no-credit', until: '2026-11-25T15:00:00.000Z' }) });
         const failure = await client.complete({ provider: 'claude-code', model: 'sonnet', prompt: 'hi' }).catch((error: unknown) => error);

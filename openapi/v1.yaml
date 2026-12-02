@@ -8,8 +8,11 @@ info:
     the admin token of the machine, a platform key (`rk_platform_…`, from pairing) or a project key of a tenant (`rk_…`).
     A platform key (or the admin token) names the tenant with `X-Runner-Tenant`. The person a request is for is
     `X-Runner-User` (with the permission `act-as-user` for a project key). Errors are `{ "error": "<code>" }`.
-    A platform key paired with a `project` owns only the tenants `<project>` and `<project>-<tenant>`: any other is
-    answered as missing (403 `outside project` when it tries to make one).
+    A tenant is an organization (2.0), shared by the apps that work for it. A platform key paired for an `app` sees the
+    tenants it made and those the admin granted it; making one another app made answers 409 `needs-grant` and leaves a
+    request the admin answers in the console. `X-Runner-App` and `X-Runner-Project` label a completion or a chat in the
+    log. Before 2.0 a platform key paired with a `project` owned only `<project>` and `<project>-<tenant>` (still
+    honoured until `POST /v1/admin/migrate-tenants`; 403 `outside project` when it tries to make another).
     Modules of the image (RUNNER_MODULES) serve `/v1/modules/<name>/…` for one tenant (a project key with the
     permission `modules`, or a platform key with `X-Runner-Tenant`) and `/hooks/<name>/…` in public.
 servers:
@@ -39,14 +42,15 @@ components:
       required: [provider, id, at, scope]
     Tenant:
       type: object
-      properties: { id: { type: string }, name: { type: string }, createdAt: { type: string, format: date-time }, usersWithAccounts: { type: integer } }
+      properties: { id: { type: string }, name: { type: string }, createdAt: { type: string, format: date-time }, usersWithAccounts: { type: integer }, platforms: { type: array, items: { type: string }, description: 'The platform keys that see it (2.0): the one that made it and those granted' } }
     Key:
       type: object
       properties:
         id: { type: string }
         kind: { type: string, enum: [platform, project] }
         tenant: { type: string }
-        project: { type: string, description: 'Platform keys: the project whose tenants it owns (<project>, <project>-…); none, every tenant' }
+        app: { type: string, description: 'Platform keys (2.0): the app it is for; it sees the tenants it made or was granted' }
+        project: { type: string, description: 'Platform keys before 2.0: the project whose tenants it owns (<project>, <project>-…); with neither, every tenant' }
         name: { type: string }
         permissions: { type: array, items: { type: string, enum: [complete, chat, 'chat:tools', accounts, 'accounts:tenant', act-as-user, keys, modules] } }
         createdAt: { type: string, format: date-time }
@@ -73,7 +77,7 @@ paths:
     post:
       security: []
       summary: A pairing code (printed by the installer) gives a platform key, shown once
-      requestBody: { content: { application/json: { schema: { type: object, properties: { code: { type: string }, name: { type: string }, project: { type: string, pattern: '^[a-z0-9]{1,32}$', description: 'The project the platform key owns the tenants of (<project>, <project>-…); none, every tenant' } }, required: [code] } } } }
+      requestBody: { content: { application/json: { schema: { type: object, properties: { code: { type: string }, name: { type: string }, app: { type: string, pattern: '^[a-z0-9]{1,32}$', description: 'The app the platform key is for (2.0)' }, project: { type: string, pattern: '^[a-z0-9]{1,32}$', description: 'Before 2.0: the project the platform key owns the tenants of (<project>, <project>-…)' } }, required: [code] } } } }
       responses:
         '200': { description: The key, content: { application/json: { schema: { type: object, properties: { key: { type: string }, record: { $ref: '#/components/schemas/Key' }, version: { type: string } } } } } }
         '401': { description: bad code }
@@ -82,7 +86,7 @@ paths:
     post:
       security: []
       summary: A platform asks to connect (device flow); the admin approves it in the console at approveUrl
-      requestBody: { content: { application/json: { schema: { type: object, properties: { name: { type: string }, project: { type: string, pattern: '^[a-z0-9]{1,32}$', description: 'The project the platform key owns the tenants of (<project>, <project>-…); none, every tenant' } } } } } }
+      requestBody: { content: { application/json: { schema: { type: object, properties: { name: { type: string }, app: { type: string, pattern: '^[a-z0-9]{1,32}$', description: 'The app the platform key is for (2.0)' }, project: { type: string, pattern: '^[a-z0-9]{1,32}$', description: 'Before 2.0: the project the platform key owns the tenants of' } } } } } }
       responses:
         '201': { description: '{ request (secret of the platform), code (shown on both sides), approveUrl, expiresAt, interval }' }
         '429': { description: busy (too many requests waiting) }
@@ -96,10 +100,35 @@ paths:
   /v1/admin/pairing/requests:
     get:
       summary: (admin token) The pairing requests waiting
-      responses: { '200': { description: '{ requests: [{ code, name, project?, from?, createdAt, expiresAt }] }' } }
+      responses: { '200': { description: '{ requests: [{ code, name, app?, project?, from?, createdAt, expiresAt }] }' } }
+  /v1/admin/grants:
+    get:
+      summary: (admin token) The apps waiting for an organization another app made
+      responses: { '200': { description: '{ grants: [{ id, tenant, key, keyName, app?, createdAt }] }' } }
+  /v1/admin/grants/{grant}/{answer}:
+    post:
+      summary: (admin token) Grants the organization to the app, or refuses
+      parameters:
+        - { name: grant, in: path, required: true, schema: { type: string } }
+        - { name: answer, in: path, required: true, schema: { type: string, enum: [approve, deny] } }
+      responses: { '200': { description: '{ grant }' }, '404': { description: no such request } }
+  /v1/admin/tenants/{tenant}/platforms/{key}:
+    put:
+      summary: (admin token) A platform key sees the tenant
+      parameters: [{ name: tenant, in: path, required: true, schema: { type: string } }, { name: key, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: '{ tenant }' }, '404': { description: not found } }
+    delete:
+      summary: (admin token) A platform key no longer sees the tenant
+      parameters: [{ name: tenant, in: path, required: true, schema: { type: string } }, { name: key, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: '{ tenant }' }, '404': { description: not found } }
+  /v1/admin/migrate-tenants:
+    post:
+      summary: (admin token) 2.0 migration of the tenants, `<app>-<org>` → `<org>` (accounts merged when the organization is there); a dry run unless apply
+      requestBody: { content: { application/json: { schema: { type: object, properties: { apply: { type: boolean }, map: { type: object, additionalProperties: { type: string }, description: 'Other names, e.g. { "crm": "consuletica" } for the tenant of the app itself' } } } } } }
+      responses: { '200': { description: '{ applied, moves: [{ from, to, merge, platforms }], skipped: [{ tenant, reason }], keys }' } }
   /v1/admin/keys/{key}/project:
     put:
-      summary: (admin token) The project of a platform key; null, every tenant (as keys made before 1.2)
+      summary: (admin token) The project of a platform key before 2.0; null, every tenant (as keys made before 1.2)
       parameters: [{ name: key, in: path, required: true, schema: { type: string } }]
       requestBody: { content: { application/json: { schema: { type: object, properties: { project: { type: [string, 'null'] } }, required: [project] } } } }
       responses: { '200': { description: '{ record }' }, '400': { description: invalid project }, '404': { description: not found } }
@@ -125,7 +154,7 @@ paths:
     post:
       summary: (platform) A tenant, with its first project key unless key is false
       requestBody: { content: { application/json: { schema: { type: object, properties: { id: { type: string }, name: { type: string }, key: { type: boolean }, keyPermissions: { type: array, items: { type: string } } }, required: [id] } } } }
-      responses: { '201': { description: '{ tenant, key?, keyRecord? }' }, '409': { description: exists } }
+      responses: { '201': { description: '{ tenant, key?, keyRecord? }' }, '409': { description: 'exists, or needs-grant { grant } when another app made it' } }
   /v1/platform/tenants/{tenant}:
     delete:
       summary: (platform) Removes a tenant, its keys and chats

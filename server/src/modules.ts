@@ -49,6 +49,8 @@ export interface RunnerModule {
     hook?(request: Request, path: string): Promise<Response | undefined>;
     /** A tenant taken off the runner: what the module keeps of it goes too. */
     removeTenant?(tenant: string): void | Promise<void>;
+    /** 2.0: a tenant took a new id (`<app>-<org>` → `<org>`), merged into `to` when that was there: what the module keeps of it follows. */
+    renameTenant?(from: string, to: string, merged: boolean): void | Promise<void>;
 }
 
 /** The modules named in RUNNER_MODULES (files or packages), each exporting `default` or `module`. */

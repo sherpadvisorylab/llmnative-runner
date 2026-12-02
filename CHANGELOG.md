@@ -4,6 +4,30 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.0.0] - 2026-12-02
+
+### Changed (breaking)
+- A tenant is an organization (issue #1): the apps of a suite that work for the same organization share its tenant and
+  its accounts. A platform key is paired for an app (`{ app }` in `/v1/pair` and `/v1/pair/requests`;
+  `client.pair(code, name, { app })`, `client.requestPairing(name, { app })`) and sees the tenants it made and those the
+  admin granted it. Making a tenant another app made answers 409 `needs-grant` and leaves a request for the admin.
+- `client.pair` and `client.requestPairing` take a scope: a string is still the project of the keys before 2.0.
+
+### Added
+- Grants: `GET /v1/admin/grants`, `POST /v1/admin/grants/<id>/approve|deny`, `PUT|DELETE
+  /v1/admin/tenants/<id>/platforms/<key>`; `client.grantRequests`, `answerGrant`, `grantTenant`; in the console, the
+  organizations asked for and, on each tenant, the apps that see it.
+- `X-Runner-App` and `X-Runner-Project` (client options `app`, `project`; `forwardToRunner` target): a label of
+  completions and chats in the log, never a scope.
+- Migration from 1.x: `POST /v1/admin/migrate-tenants` (`client.migrateTenants`, CLI `migrate-tenants [--apply]
+  [<from>=<to>]`), a dry run by default. `<app>-<org>` → `<org>`; into an organization already there the accounts are
+  merged (the same token once, the order of the one there first); keys, module data (`RunnerModule.renameTenant`) and
+  grants follow; the platform keys of a project become keys of the app and keep seeing what they saw.
+
+### Kept
+- Platform keys of a project made before 2.0 keep owning `<project>` and `<project>-…` until the migration; keys with
+  neither app nor project keep seeing every tenant.
+
 ## [1.5.0] - 2026-11-28
 
 ### Changed
