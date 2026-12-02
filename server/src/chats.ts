@@ -13,7 +13,12 @@ export const CHAT_LABEL = 'llmnative.runner.chat';
 /** A chat no one wrote to for this long is closed (its container removed). */
 export const CHAT_IDLE_MS = 30 * 60_000;
 export const CHAT_ID = /^[a-f0-9]{8}$/;
-const MESSAGE_MAX = 20_000;
+/** The longest message: the brief of an agent carries what it collected (a page, a sitemap, a CSV). */
+const MESSAGE_MAX = 1_000_000;
+/** Above this a message never goes in a variable of the environment (Linux takes ~128 KB per variable). */
+const MESSAGE_IN_ENV_MAX = 100_000;
+/** Where a message is written in the container of the chat, read by the harness from there. */
+export const CHAT_MESSAGE_FILE = '/tmp/runner-message.txt';
 
 /** What a chat says to the client as it answers, one JSON line each. */
 export type ChatEvent =
@@ -147,19 +152,22 @@ export function dockerChatHost(command = 'docker', network?: string, limits: { m
 }
 
 /**
- * The harness, on the message in RUNNER_PROMPT; no tool that writes or runs commands. With the tools of the
- * client, its MCP server: for Claude Code a file written from RUNNER_MCP (the token of the chat never on a command
- * line), for opencode its configuration in OPENCODE_CONFIG_CONTENT.
+ * The harness, on the message in RUNNER_PROMPT or, `input: 'file'`, in CHAT_MESSAGE_FILE (a long one: the brief of an
+ * agent); no tool that writes or runs commands. With the tools of the client, its MCP server: for Claude Code a file
+ * written from RUNNER_MCP (the token of the chat never on a command line), for opencode its configuration in
+ * OPENCODE_CONFIG_CONTENT. opencode takes a message too long for an argument as an attached file.
  */
-export function chatScript(engine: 'claude-code' | 'opencode', continued: boolean, tools = false): string {
+export function chatScript(engine: 'claude-code' | 'opencode', continued: boolean, tools = false, input: 'env' | 'file' | 'attach' = 'env'): string {
     if (engine === 'claude-code') {
         // The subscription, never an API key; the prompt from stdin (the list of tools would take it).
         const mcp = tools ? `umask 077 && printf '%s' "$RUNNER_MCP" > /tmp/tools-mcp.json && ` : '';
         const allow = tools ? ' --mcp-config /tmp/tools-mcp.json --allowedTools mcp__tools' : '';
+        const message = input === 'env' ? `printf '%s' "$RUNNER_PROMPT"` : `cat ${CHAT_MESSAGE_FILE}`;
         // The files of the messages are outside the folder of the chat: Claude Code reads only where it is let (--add-dir).
-        return `mkdir -p ${CHAT_FILES_DIR} ${CHAT_WORK_DIR} && cd ${CHAT_WORK_DIR} && ${mcp}printf '%s' "$RUNNER_PROMPT" | env -u ANTHROPIC_API_KEY -u RUNNER_MCP DISABLE_AUTOUPDATER=1 claude -p --output-format stream-json --verbose --include-partial-messages --model "$RUNNER_MODEL"\${RUNNER_EFFORT:+ --effort "$RUNNER_EFFORT"}${continued ? ' --continue' : ''}${allow} --add-dir ${CHAT_FILES_DIR} --disallowedTools Edit Write NotebookEdit Bash`;
+        return `mkdir -p ${CHAT_FILES_DIR} ${CHAT_WORK_DIR} && cd ${CHAT_WORK_DIR} && ${mcp}${message} | env -u ANTHROPIC_API_KEY -u RUNNER_MCP DISABLE_AUTOUPDATER=1 claude -p --output-format stream-json --verbose --include-partial-messages --model "$RUNNER_MODEL"\${RUNNER_EFFORT:+ --effort "$RUNNER_EFFORT"}${continued ? ' --continue' : ''}${allow} --add-dir ${CHAT_FILES_DIR} --disallowedTools Edit Write NotebookEdit Bash`;
     }
-    return `mkdir -p ${CHAT_WORK_DIR} && cd ${CHAT_WORK_DIR} && opencode run --model "$RUNNER_MODEL"\${RUNNER_VARIANT:+ --variant "$RUNNER_VARIANT"}${continued ? ' --continue' : ''} "$RUNNER_PROMPT"`;
+    const message = input === 'env' ? '"$RUNNER_PROMPT"' : input === 'attach' ? `-f ${CHAT_MESSAGE_FILE} "Answer the message in the attached file."` : `"$(cat ${CHAT_MESSAGE_FILE})"`;
+    return `mkdir -p ${CHAT_WORK_DIR} && cd ${CHAT_WORK_DIR} && opencode run --model "$RUNNER_MODEL"\${RUNNER_VARIANT:+ --variant "$RUNNER_VARIANT"}${continued ? ' --continue' : ''} ${message}`;
 }
 
 /** The variables of a message that give the harness its permissions and, with tools, the MCP server of the client. */
@@ -367,6 +375,8 @@ export class ServerChats {
         if (!chat) throw new ChatError('no-chat', 404);
         if (chat.busy) throw new ChatError('busy', 409);
         if (!text.trim() || text.length > MESSAGE_MAX) throw new ChatError('invalid', 400);
+        // A long message without a way to write it in the container would not fit in a variable of the environment.
+        if (text.length > MESSAGE_IN_ENV_MAX && !this.deps.host.write) throw new ChatError('invalid', 400);
         if (files.length && !this.deps.host.write) throw new ChatError('no-files', 400);
         const { env, accounts } = this.deps.keys(chat.user);
         const all = connectedAccounts(env, accounts)[model.provider] ?? [];
@@ -393,6 +403,18 @@ export class ServerChats {
         chat.emit = emit;
         chat.lastActive = this.now();
         const tools = chat.tools.length && this.deps.toolsUrl ? { list: chat.tools, url: this.deps.toolsUrl(chat.id), token: chat.token } : undefined;
+        // The message in a file of the container (read by the harness), never in a variable when it is long or the
+        // container can take a file: the brief of an agent may be far longer than a variable of the environment holds.
+        let input: 'env' | 'file' | 'attach' = 'env';
+        if (this.deps.host.write) {
+            try {
+                await this.deps.host.write(chat.container, CHAT_MESSAGE_FILE, Buffer.from(text, 'utf8'));
+                input = engine === 'opencode' && Buffer.byteLength(text, 'utf8') > MESSAGE_IN_ENV_MAX ? 'attach' : 'file';
+            } catch {
+                chat.busy = false;
+                throw new ChatError('failed', 502);
+            }
+        }
         // Each message said in the log: where it runs, how it ended and how long it took. Never what it says.
         const began = this.now();
         this.deps.log('chat message', { tenant: this.deps.tenant, chat: id, ...chat.label, provider: model.provider, model: model.model, ...(effort ? { effort } : {}), ...(model.variant ? { variant: model.variant } : {}) });
@@ -419,7 +441,7 @@ export class ServerChats {
                         emit(event);
                     }
                 });
-                const code = await this.deps.host.exec(chat.container, chatScript(engine, chat.messages > 0, !!tools), { ...keys, ...chatConfig(engine, tools), RUNNER_PROMPT: text }, (chunk) => {
+                const code = await this.deps.host.exec(chat.container, chatScript(engine, chat.messages > 0, !!tools, input), { ...keys, ...chatConfig(engine, tools), ...(input === 'env' ? { RUNNER_PROMPT: text } : {}) }, (chunk) => {
                     heard = this.now();
                     tail = (tail + chunk).slice(-4000);
                     reader.push(chunk);

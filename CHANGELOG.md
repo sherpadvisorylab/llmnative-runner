@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.0.2] - 2026-12-02
+
+### Fixed
+- A message of a chat can be up to 1 MB (it was 20,000 characters): the brief of an agent carries what it collected
+  (a page, a sitemap, a CSV) and was refused as `invalid`. The message reaches the harness from a file of the container
+  (`/tmp/runner-message.txt`), never from a variable of the environment, which Linux limits to ~128 KB; opencode takes
+  a message too long for an argument as an attached file.
+
 ## [2.0.1] - 2026-12-02
 
 ### Fixed

@@ -175,6 +175,22 @@ describe('the runner over HTTP', () => {
         expect(models.json.providers.find((p: { id: string }) => p.id === 'claude-code')).toMatchObject({ accounts: 1, yours: 1, tenant: 0, available: 1 });
     });
 
+    it('a long message (the brief of an agent) reaches the harness from a file of the container, never from a variable', async () => {
+        const { call, tenantKey, fake } = await start(() => ({ output: claudeResult('ok') }));
+        const ana = { key: tenantKey, headers: { 'x-runner-user': 'ana' } };
+        await call('POST', '/v1/accounts/claude-code', { ...ana, body: { token: TOKEN(1) } });
+        await call('POST', '/v1/chats', { ...ana, body: { id: 'abcdef09' } });
+        const brief = 'x'.repeat(150_000);
+        const reply = await call('POST', '/v1/chats/abcdef09/messages', { ...ana, body: { text: brief, model: { provider: 'claude-code', model: 'sonnet' } } });
+        expect(reply.status).toBe(200);
+        const exec = fake.execs.at(-1)!;
+        expect(exec.script).toContain('cat /tmp/runner-message.txt |');
+        expect(exec.env.RUNNER_PROMPT).toBeUndefined();
+        expect(JSON.stringify(exec.env)).not.toContain('xxxxxxxxxx');
+        // Too long even for a file: refused, said in the stream of the reply.
+        expect((await call('POST', '/v1/chats/abcdef09/messages', { ...ana, body: { text: 'y'.repeat(1_000_001), model: { provider: 'claude-code', model: 'sonnet' } } })).text).toContain('"message":"invalid"');
+    });
+
     it('a full runner gives a new chat of a person the place of their idle chat used least lately, never of another', async () => {
         const { call, tenantKey, lines } = await start();
         const as = (user: string) => ({ key: tenantKey, headers: { 'x-runner-user': user } });
