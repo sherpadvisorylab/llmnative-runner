@@ -15,7 +15,7 @@ describe('the installer', () => {
     it('installs the version of the package', () => {
         const version = JSON.parse(read('package.json')).version as string;
         expect(read('install/install.sh')).toContain(`VERSION="${version}"`);
-        expect(read('install/coolify.yaml')).toContain(`llmnative-runner:${version}`);
+        expect(read('install/coolify.yaml')).toContain(`llmnative-runner:${'$'}{RUNNER_VERSION:-${version}}`);
     });
 
     it('is read whole before it runs: piped into sh, no command can swallow the rest of it', () => {

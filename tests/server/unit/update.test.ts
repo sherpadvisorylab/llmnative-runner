@@ -32,6 +32,11 @@ describe('the install of this runner', () => {
         expect(await selfInstall(fakeDocker().run, 'runner-1')).toEqual({ workingDir: '/opt/llmnative-runner', service: 'runner', network: 'llmnative-runner_default', dataVolume: 'llmnative-runner_runner-data' });
     });
 
+    it('a resource of Coolify (2.6): none, Coolify updates it', async () => {
+        const coolify = [JSON.stringify({ 'coolify.managed': 'true', 'com.docker.compose.project.working_dir': '/data/coolify/services/abc', 'com.docker.compose.service': 'runner' }), JSON.stringify([{ Type: 'volume', Name: 'abc_runner-data', Destination: '/data' }]), JSON.stringify({ abc: {} })].join('|');
+        expect(await selfInstall(fakeDocker(coolify).run, 'runner-1')).toBeUndefined();
+    });
+
     it('not a compose service (a Coolify resource, a container run by hand): none', async () => {
         const plain = [JSON.stringify({}), JSON.stringify([]), JSON.stringify({ bridge: {} })].join('|');
         expect(await selfInstall(fakeDocker(plain).run, 'runner-1')).toBeUndefined();

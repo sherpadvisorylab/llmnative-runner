@@ -4,6 +4,7 @@ import { ActionButton, Alert, Badge, Card, Form, LoadingButton, Modal, ModalYesN
 import type { RunnerStatus } from '../client';
 import type { InstallPhase } from '../setup/steps';
 import { InstallGuide } from './InstallGuide';
+import { CoolifyInstall } from './CoolifyInstall';
 import { fill, textsFor, type RunnerUiTexts } from './texts';
 
 // The runners of a platform (a CMS, a studio), outside its tenants: the list with their state, adding one (installed
@@ -150,7 +151,7 @@ export function RunnersSettings({ fleet, locale, texts }: RunnersSettingsProps) 
     );
 }
 
-type Mode = 'choose' | 'automatic' | 'guided' | 'existing';
+type Mode = 'choose' | 'automatic' | 'guided' | 'existing' | 'coolify';
 
 /** The buttons of a step, in the footer of the modal (on the right, as the other modals). */
 function Actions({ target, children }: { target: HTMLElement | null; children: React.ReactNode }) {
@@ -183,9 +184,10 @@ export function AddRunner({ fleet, t, locale, onClose, onAdded, position }: { fl
             <div className="flex flex-col gap-4">
                 {error && <Alert variant="danger">{error}</Alert>}
                 {mode === 'choose' && (
-                    <div className="grid gap-3 sm:grid-cols-3">
+                    <div className="grid gap-3 sm:grid-cols-2">
                         {fleet.install && <Choice title={t.addAutomatic} hint={t.addAutomaticHint} onClick={() => setMode('automatic')} />}
                         <Choice title={t.addGuided} hint={t.addGuidedHint} onClick={() => setMode('guided')} />
+                        <Choice title={t.addCoolify} hint={t.addCoolifyHint} onClick={() => setMode('coolify')} />
                         <Choice title={t.addExisting} hint={t.addExistingHint} onClick={() => setMode('existing')} />
                     </div>
                 )}
@@ -199,6 +201,9 @@ export function AddRunner({ fleet, t, locale, onClose, onAdded, position }: { fl
                 )}
                 {mode === 'guided' && (
                     <InstallGuide locale={locale} texts={t} onPair={async ({ url, code }) => { await onAdded(await fleet.add({ name: hostOf(url), url, code })); }} />
+                )}
+                {mode === 'coolify' && (
+                    <CoolifyInstall t={t} footer={footer} onConnect={async (url, code) => { try { await onAdded(await fleet.add({ name: hostOf(url), url, code })); } catch (failure) { fail(failure); } }} />
                 )}
                 {mode === 'existing' && (
                     <ExistingRunner

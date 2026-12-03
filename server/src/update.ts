@@ -37,6 +37,9 @@ export async function selfInstall(run: Run, container: string): Promise<SelfInst
     if (code !== 0) return undefined;
     try {
         const [labels, mounts, networks] = output.trim().split('|').map((part) => JSON.parse(part)) as [Record<string, string>, Array<{ Type?: string; Name?: string; Destination?: string }>, Record<string, unknown>];
+        // A Coolify resource (2.6): Coolify makes its compose and its environment again at each deploy, so it is
+        // updated through Coolify (setup/coolify.ts), never from inside.
+        if (labels['coolify.managed'] === 'true') return undefined;
         const workingDir = labels['com.docker.compose.project.working_dir'];
         const service = labels['com.docker.compose.service'];
         const dataVolume = mounts.find((mount) => mount.Destination === '/data' && mount.Type === 'volume')?.Name;

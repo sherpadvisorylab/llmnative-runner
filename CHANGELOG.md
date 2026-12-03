@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.6.0] - 2026-12-03
+
+### Added
+- Runners on Coolify (runner #3, step 5). `install/coolify.yaml` takes the version of both images from the variable
+  `RUNNER_VERSION`, so a runner there is updated through the API of Coolify: `@llmnative/runner/setup` has
+  `coolifyCompose(version)` (the same file), `coolifyClient`, `checkCoolify(link)` and `updateOnCoolify(link, version)`
+  (the variable set, the resource deployed again). The screen to add a runner has "On Coolify": the compose to paste,
+  what to do in Coolify, then its address and the pairing code.
+
+### Changed
+- A runner on Coolify (label `coolify.managed`) does not update itself: Coolify recreates its containers from its own
+  panel (`not-compose`, `updatable: false`).
+
 ## [2.5.0] - 2026-12-03
 
 ### Added

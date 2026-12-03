@@ -8,6 +8,7 @@ import { RunnerClient } from '../client';
 import { installArguments, installScriptUrl, parseInstallOutput, phaseOf, type InstallOptions, type InstallPhase } from './steps';
 
 export * from './steps';
+export * from './coolify';
 
 export type SshTarget = {
     host: string;

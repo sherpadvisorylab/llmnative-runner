@@ -205,3 +205,20 @@ describe('connecting a runner already installed', () => {
         }
     });
 });
+
+// 2.6 (runner #3, step 5): a runner on Coolify.
+describe('adding a runner on Coolify', () => {
+    it('shows the compose to paste and what to do, then connects with its address and the code of its terminal', async () => {
+        const runner = { id: 'r2', name: 'coolify', url: 'https://runner.coolify.test' };
+        const fleet: RunnerFleet = { list: async () => [], add: vi.fn(async () => runner as never), update: vi.fn(async () => {}), remove: vi.fn(async () => {}), status: vi.fn() };
+        render(<RunnersSettings fleet={fleet} />, { wrapper: wrap });
+        fireEvent.click(await screen.findByText('Add a runner'));
+        fireEvent.click(await screen.findByText('On Coolify'));
+        expect(screen.getByText(/New resource → Docker Compose/)).toBeTruthy();
+        expect(document.body.textContent).toContain('llmnative-runner:${RUNNER_VERSION:-');
+        fireEvent.change(document.querySelector('input[name="url"]')!, { target: { value: 'runner.coolify.test' } });
+        fireEvent.change(document.querySelector('input[name="code"]')!, { target: { value: 'ABCD-EFGH' } });
+        await act(async () => { fireEvent.click(screen.getByText('Connect')); });
+        expect(fleet.add).toHaveBeenCalledWith({ name: 'runner.coolify.test', url: 'https://runner.coolify.test', code: 'ABCD-EFGH' });
+    });
+});
