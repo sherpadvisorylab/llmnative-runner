@@ -227,7 +227,7 @@ paths:
       parameters: [{ $ref: '#/components/parameters/tenant' }, { $ref: '#/components/parameters/user' }]
       requestBody: { content: { application/json: { schema: { type: object, properties: { provider: { enum: [claude-code, opencode-go, opencode, anthropic, openai, gemini, mistral, deepseek, openrouter] }, model: { type: string, description: 'For opencode, bare or as opencode names it (gemini → google/<model>)' }, prompt: { type: string, maxLength: 200000 }, effort: { enum: [low, medium, high, xhigh, max] } }, required: [provider, model, prompt] } } } }
       responses:
-        '200': { description: '{ text, usage? }' }
+        '200': { description: '{ text, usage?, outcome } — outcome (2.2): { status: ok|no-credit|failed|stopped, usage?, paidBy { provider, account, kind: subscription|key }, model, until? }' }
         '409': { description: 'no-provider | no-credit (with until)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '429': { description: busy }
   /v1/chats:

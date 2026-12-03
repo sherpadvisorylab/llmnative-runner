@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.2.0] - 2026-12-03
+
+### Added
+- The outcome of every run, readable by a machine (runner #3, step 1): an answer brings `outcome`, a message of a chat
+  ends with `done` (or `error`) carrying it: `{ status: 'ok' | 'no-credit' | 'failed' | 'stopped', usage, paidBy, model,
+  until? }`. `usage` has the tokens read from and written to the cache apart (`cacheReadTokens`, `cacheWriteTokens`),
+  the reasoning tokens and the cost the harness estimates (`costUsd`); `inputTokens` still holds the cache too.
+  `paidBy` is the id of the account on the runner (`u:` of the person, `t:` of the tenant) and its kind
+  (`subscription` or `key`): never a key, a label or an email. Chats on Claude Code report their tokens too.
+- opencode runs with `--format json`: its text part by part, the tokens and the cost of each step, an error said as one
+  (a plain text from an older opencode is still read).
+
+### Changed
+- An account out of credit is read from what the harness says in a structured way: the `rate_limit_event` of Claude
+  Code refused by a limit of the subscription (its reset is the end of the wait), a 402 of the provider. The patterns
+  on the text remain only for a harness that says nothing of it; the log tells which (`creditFrom: harness | text`),
+  with the tokens of the run.
+
 ## [2.1.0] - 2026-12-02
 
 ### Added

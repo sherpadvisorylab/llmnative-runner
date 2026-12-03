@@ -169,7 +169,12 @@ describe('the runner over HTTP', () => {
         // Bob has no subscription and the tenant none: nothing to run with.
         expect((await call('POST', '/v1/complete', { ...bob, body: { provider: 'claude-code', model: 'sonnet', prompt: 'hi' } })).json).toEqual({ error: 'no-provider' });
         const answer = await call('POST', '/v1/complete', { ...ana, body: { provider: 'claude-code', model: 'sonnet', prompt: 'hi' } });
-        expect(answer.json).toEqual({ text: 'hello', usage: { inputTokens: 10, outputTokens: 5 } });
+        expect(answer.json).toEqual({
+            text: 'hello', usage: { inputTokens: 10, outputTokens: 5 },
+            // 3.0: who paid (the id of the account, never its label: "ana@example.com" stays out) and the model.
+            outcome: { status: 'ok', usage: { inputTokens: 10, outputTokens: 5 }, paidBy: { provider: 'claude-code', account: `u:${added.json.account.id}`, kind: 'subscription' }, model: 'sonnet' },
+        });
+        expect(answer.text).not.toContain('ana@example.com');
         expect(fake.execs.at(-1)!.env.CLAUDE_CODE_OAUTH_TOKEN).toBe(TOKEN(1));
         const models = await call('GET', '/v1/models', ana);
         expect(models.json.providers.find((p: { id: string }) => p.id === 'claude-code')).toMatchObject({ accounts: 1, yours: 1, tenant: 0, available: 1 });
@@ -231,7 +236,11 @@ describe('the runner over HTTP', () => {
         expect(models.find((p: { id: string }) => p.id === 'anthropic')).toMatchObject({ kind: 'usage', models: [], accounts: 1, tenant: 1 });
         expect(models.find((p: { id: string }) => p.id === 'claude-code')).toMatchObject({ kind: 'subscription', accounts: 0 });
         const ana = { key: tenantKey, headers: { 'x-runner-user': 'ana' } };
-        expect((await call('POST', '/v1/complete', { ...ana, body: { provider: 'anthropic', model: 'claude-sonnet-5-5', prompt: 'hi' } })).json).toEqual({ text: 'the answer' });
+        expect((await call('POST', '/v1/complete', { ...ana, body: { provider: 'anthropic', model: 'claude-sonnet-5-5', prompt: 'hi' } })).json).toEqual({
+            text: 'the answer',
+            outcome: { status: 'ok', paidBy: { provider: 'anthropic', account: `t:${added.json.account.id}`, kind: 'key' }, model: 'anthropic/claude-sonnet-5-5' },
+        });
+        expect(fake.execs.at(-1)!.script).toContain('--format json');
         const exec = fake.execs.at(-1)!;
         expect([exec.env.RUNNER_MODEL, exec.env.ANTHROPIC_API_KEY]).toEqual(['anthropic/claude-sonnet-5-5', 'sk-ant-api03-abcdefghijkl']);
         expect((await call('POST', '/v1/complete', { ...ana, body: { provider: 'gemini', model: 'gemini-3.8-flash', prompt: 'hi' } })).status).toBe(200);
@@ -271,6 +280,43 @@ describe('the runner over HTTP', () => {
         expect(listed.json.accounts[0].noCreditUntil).toBe(new Date(1895600000 * 1000).toISOString());
     });
 
+    // 3.0 (runner #3): the limit of the subscription read from the event of Claude Code, not from its text.
+    it('in a chat, an account refused by the limit of its subscription gives way to the next; the last one ends with its outcome', async () => {
+        const resets = 1895600000;
+        const refused = () => ({
+            output: [
+                JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: resets, rateLimitType: 'seven_day' } }),
+                // A text no pattern knows: the event alone says it is out of credit.
+                JSON.stringify({ type: 'result', is_error: true, result: 'Limite settimanale raggiunto', usage: { input_tokens: 3, output_tokens: 0 } }),
+                '',
+            ].join('\n'),
+            code: 1,
+        });
+        let calls = 0;
+        const { call, tenantKey, platformKey, lines } = await start(() => {
+            calls += 1;
+            return calls === 1 ? refused() : { output: claudeResult('from the second') };
+        });
+        const ana = { key: tenantKey, headers: { 'x-runner-user': 'ana' } };
+        await call('POST', '/v1/accounts/claude-code', { ...ana, body: { token: TOKEN(1) } });
+        await call('POST', '/v1/accounts/claude-code', { key: platformKey, headers: { 'x-runner-tenant': 'acme' }, body: { token: TOKEN(2) } });
+        await call('POST', '/v1/chats', { ...ana, body: { id: 'abcdef05' } });
+        const reply = await call('POST', '/v1/chats/abcdef05/messages', { ...ana, body: { text: 'hello', model: { provider: 'claude-code', model: 'sonnet' } } });
+        const events = reply.text.trim().split('\n').map((line) => JSON.parse(line));
+        expect(events.at(-1)).toMatchObject({ type: 'done', outcome: { status: 'ok', paidBy: { kind: 'subscription' }, usage: { inputTokens: 10, outputTokens: 5 } } });
+        expect(events.at(-1).outcome.paidBy.account).toMatch(/^t:/);
+        expect(lines.some((line) => line.creditFrom === 'harness' && line.outOfCreditUntil === new Date(resets * 1000).toISOString())).toBe(true);
+
+        // Both refused: the last one says until when, with its outcome.
+        calls = -100;
+        const both = await start(refused);
+        await both.call('POST', '/v1/accounts/claude-code', { key: both.tenantKey, headers: { 'x-runner-user': 'ana' }, body: { token: TOKEN(1) } });
+        await both.call('POST', '/v1/chats', { key: both.tenantKey, headers: { 'x-runner-user': 'ana' }, body: { id: 'abcdef06' } });
+        const ended = await both.call('POST', '/v1/chats/abcdef06/messages', { key: both.tenantKey, headers: { 'x-runner-user': 'ana' }, body: { text: 'hello', model: { provider: 'claude-code', model: 'sonnet' } } });
+        const last = ended.text.trim().split('\n').map((line) => JSON.parse(line)).at(-1);
+        expect(last).toMatchObject({ type: 'error', message: `no-credit:${new Date(resets * 1000).toISOString()}`, outcome: { status: 'no-credit', until: new Date(resets * 1000).toISOString(), paidBy: { provider: 'claude-code', kind: 'subscription' } } });
+    });
+
     it('a chat belongs to its person: replies stream as JSON lines, others cannot reach it', async () => {
         const { call, tenantKey } = await start(() => ({
             output: [
@@ -285,7 +331,8 @@ describe('the runner over HTTP', () => {
         expect((await call('POST', '/v1/chats', { ...ana, body: { id: 'abcdef01', tools: [{ name: 'read_page', description: 'Reads', inputSchema: { type: 'object' } }] } })).status).toBe(201);
         const reply = await call('POST', '/v1/chats/abcdef01/messages', { ...ana, body: { text: 'hello', model: { provider: 'claude-code', model: 'sonnet' } } });
         const events = reply.text.trim().split('\n').map((line) => JSON.parse(line));
-        expect(events).toEqual([{ type: 'text', text: 'Hi ' }, { type: 'text', text: 'Ana' }, { type: 'done' }]);
+        expect(events.slice(0, 2)).toEqual([{ type: 'text', text: 'Hi ' }, { type: 'text', text: 'Ana' }]);
+        expect(events[2]).toMatchObject({ type: 'done', outcome: { status: 'ok', paidBy: { provider: 'claude-code', kind: 'subscription' }, model: 'sonnet' } });
         expect((await call('POST', '/v1/chats/abcdef01/messages', { key: tenantKey, headers: { 'x-runner-user': 'bob' }, body: { text: 'hi', model: { provider: 'claude-code', model: 'sonnet' } } })).status).toBe(404);
         expect((await call('DELETE', '/v1/chats/abcdef01', ana)).json).toEqual({ closed: true });
     });
@@ -351,7 +398,7 @@ describe('the runner over HTTP', () => {
         });
         expect(events[0]).toMatchObject({ type: 'tool-call', name: 'read_page', input: { url: '/home' } });
         expect(holder.result).toEqual({ result: '<h1>Home</h1>' });
-        expect(events.at(-1)).toEqual({ type: 'done' });
+        expect(events.at(-1)).toMatchObject({ type: 'done', outcome: { status: 'ok' } });
         expect((await call('POST', '/v1/internal/acme/chats/abcdef02/tool', { body: { name: 'read_page', input: {} }, headers: { 'x-chat-token': 'nope' } })).status).toBe(401);
     });
 

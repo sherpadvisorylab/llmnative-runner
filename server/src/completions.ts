@@ -1,7 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import type { ChatHost, Keys } from './chats.ts';
 import { KEY_PROVIDERS, OPENCODE_GO, OPENCODE_ZEN } from './accounts.ts';
-import { CLAUDE_CODE, accountKey, candidateEnv, connectedAccounts, opencodeModel, outOfCredit, type Candidate } from './providers.ts';
+import { CLAUDE_CODE, accountKey, candidateEnv, connectedAccounts, opencodeModel, type Candidate } from './providers.ts';
+import { creditOf, paidByOf, readClaudeEvent, readOpencodeEvent, readSignals, type HarnessSignals, type RunOutcome, type RunUsage } from './outcome.ts';
 
 // One answer with an account of the runner (Claude Code, OpenCode Go/Zen, or an API key opencode runs): the prompt in, the text out. No tool: a short-lived
 // container of the image of the harnesses, removed at once. It runs with the accounts of the person (when the client
@@ -36,7 +37,8 @@ const NO_TOOLS = 'Edit Write NotebookEdit Bash WebFetch WebSearch Read Glob Grep
 const OPENCODE_CONFIG = JSON.stringify({ permission: { edit: 'deny', bash: 'deny', webfetch: 'deny' } });
 
 export type CompletionRequest = { provider: CompletionProvider; model: string; prompt: string; effort?: (typeof EFFORTS)[number] };
-export type CompletionAnswer = { text: string; usage?: { inputTokens: number; outputTokens: number } };
+/** `outcome` (3.0): how it ended, its tokens (with the cache), the account that paid, the model. */
+export type CompletionAnswer = { text: string; usage?: RunUsage; outcome?: RunOutcome };
 
 export class CompletionError extends Error {
     readonly status: number;
@@ -75,7 +77,8 @@ export function completionScript(fromFile: boolean): string {
  */
 export function opencodeCompletionScript(fromFile: boolean, attach: boolean): string {
     const message = !fromFile ? '"$RUNNER_PROMPT"' : attach ? `-f ${PROMPT_FILE} "Answer the request in the attached file."` : `"$(cat ${PROMPT_FILE})"`;
-    return `cd /tmp && env -u RUNNER_PROMPT opencode run --model "$RUNNER_MODEL"\${RUNNER_VARIANT:+ --variant "$RUNNER_VARIANT"} ${message}`;
+    // Its JSON events (3.0): the text, the tokens and the cost of each step, an error said as one.
+    return `cd /tmp && env -u RUNNER_PROMPT opencode run --format json --model "$RUNNER_MODEL"\${RUNNER_VARIANT:+ --variant "$RUNNER_VARIANT"} ${message}`;
 }
 
 /** The answer in the stream-json of Claude Code: its result event, with the tokens it used. */
@@ -205,27 +208,35 @@ export class ServerCompletions {
                     output = (output + chunk).slice(-2_000_000);
                 }).finally(() => clearTimeout(timer));
                 const seconds = Math.round((this.now() - began) / 1000);
-                // Never the prompt nor the answer nor the key: which key, which model, how it went, how long.
-                this.deps.log('completion', { tenant: this.deps.tenant, key: who.key, ...(who.user ? { user: who.user } : {}), ...who.label, provider: request.provider, model, seconds, code, account: account.id, ...(timedOut ? { timeout: true } : {}) });
-                if (timedOut) throw new CompletionError('timeout', 504);
-                if (claude) {
+                // What the harness said in a structured way: the tokens, a limit that refused the run, the error.
+                const signals: HarnessSignals = {};
+                const structured = readSignals(output, claude ? readClaudeEvent : readOpencodeEvent, signals);
+                const paidBy = paidByOf(request.provider, account);
+                const ok = (text: string, usage?: RunUsage): CompletionAnswer => ({
+                    text, ...(usage ? { usage } : {}), outcome: { status: 'ok', ...(usage ? { usage } : {}), paidBy, model },
+                });
+                let answer: CompletionAnswer | undefined;
+                if (!timedOut && claude) {
                     const result = completionResultOf(output);
-                    if (result?.ok) return result.answer;
-                    const until = outOfCredit(result && !result.ok ? `${output}\n${result.message}` : output, this.now());
-                    if (until !== undefined) {
-                        // Out of credit: this account skipped (by the chats too) until it may have some again; the next one.
-                        this.deps.credit?.spent(accountKey(request.provider, account), until);
-                        lastUntil = lastUntil === undefined ? until : Math.min(lastUntil, until);
-                        continue;
-                    }
-                    throw new CompletionError('failed', 502);
+                    if (result?.ok) answer = ok(result.answer.text, signals.usage ?? result.answer.usage);
+                } else if (!timedOut) {
+                    const text = structured ? (signals.text ?? '').trim() : opencodeTextOf(output);
+                    if (code === 0 && text && !signals.isError) answer = ok(text, signals.usage);
                 }
-                const text = opencodeTextOf(output);
-                if (code === 0 && text) return { text };
-                const until = outOfCredit(output, this.now());
-                if (until !== undefined) {
-                    this.deps.credit?.spent(accountKey(request.provider, account), until);
-                    lastUntil = lastUntil === undefined ? until : Math.min(lastUntil, until);
+                const credit = answer || timedOut ? undefined : creditOf(signals, output, this.now());
+                // Never the prompt nor the answer nor the key: which key, which model, how it went, how long, the tokens.
+                this.deps.log('completion', {
+                    tenant: this.deps.tenant, key: who.key, ...(who.user ? { user: who.user } : {}), ...who.label, provider: request.provider, model, seconds, code, account: account.id,
+                    ...(timedOut ? { timeout: true } : {}),
+                    ...(signals.usage ? { inputTokens: signals.usage.inputTokens, outputTokens: signals.usage.outputTokens } : {}),
+                    ...(credit ? { outOfCreditUntil: new Date(credit.until).toISOString(), creditFrom: credit.from } : {}),
+                });
+                if (timedOut) throw new CompletionError('timeout', 504);
+                if (answer) return answer;
+                if (credit) {
+                    // Out of credit: this account skipped (by the chats too) until it may have some again; the next one.
+                    this.deps.credit?.spent(accountKey(request.provider, account), credit.until);
+                    lastUntil = lastUntil === undefined ? credit.until : Math.min(lastUntil, credit.until);
                     continue;
                 }
                 throw new CompletionError('failed', 502);

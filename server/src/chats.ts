@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { CLAUDE_CODE, accountKey, candidateEnv, connectedAccounts, opencodeModel, outOfCredit, type Candidate } from './providers.ts';
+import { CLAUDE_CODE, accountKey, candidateEnv, connectedAccounts, opencodeModel, type Candidate } from './providers.ts';
+import { creditOf, paidByOf, readClaudeEvent, readOpencodeEvent, type HarnessSignals, type RunOutcome } from './outcome.ts';
 
 // The chats of a client with a harness on the runner: Claude Code or opencode, with the accounts of the person (or
 // of the tenant). One container per chat; each message runs the harness in it, continuing the conversation of the
@@ -26,8 +27,9 @@ export type ChatEvent =
     /** The reasoning of the model as it is written. */
     | { type: 'reasoning'; text: string }
     | { type: 'step'; id: string; label: string; status: 'running' | 'done' }
-    | { type: 'done' }
-    | { type: 'error'; message: string }
+    /** `outcome` (3.0): how the message ended, its tokens, the account that paid, the model. */
+    | { type: 'done'; outcome?: RunOutcome }
+    | { type: 'error'; message: string; outcome?: RunOutcome }
     | { type: 'tool-call'; id: string; name: string; input: Record<string, unknown> };
 
 /**
@@ -167,7 +169,8 @@ export function chatScript(engine: 'claude-code' | 'opencode', continued: boolea
         return `mkdir -p ${CHAT_FILES_DIR} ${CHAT_WORK_DIR} && cd ${CHAT_WORK_DIR} && ${mcp}${message} | env -u ANTHROPIC_API_KEY -u RUNNER_MCP DISABLE_AUTOUPDATER=1 claude -p --output-format stream-json --verbose --include-partial-messages --model "$RUNNER_MODEL"\${RUNNER_EFFORT:+ --effort "$RUNNER_EFFORT"}${continued ? ' --continue' : ''}${allow} --add-dir ${CHAT_FILES_DIR} --disallowedTools Edit Write NotebookEdit Bash`;
     }
     const message = input === 'env' ? '"$RUNNER_PROMPT"' : input === 'attach' ? `-f ${CHAT_MESSAGE_FILE} "Answer the message in the attached file."` : `"$(cat ${CHAT_MESSAGE_FILE})"`;
-    return `mkdir -p ${CHAT_WORK_DIR} && cd ${CHAT_WORK_DIR} && opencode run --model "$RUNNER_MODEL"\${RUNNER_VARIANT:+ --variant "$RUNNER_VARIANT"}${continued ? ' --continue' : ''} ${message}`;
+    // Its JSON events (3.0): the text part by part, the tokens of each step, an error said as one.
+    return `mkdir -p ${CHAT_WORK_DIR} && cd ${CHAT_WORK_DIR} && opencode run --format json --model "$RUNNER_MODEL"\${RUNNER_VARIANT:+ --variant "$RUNNER_VARIANT"}${continued ? ' --continue' : ''} ${message}`;
 }
 
 /** The variables of a message that give the harness its permissions and, with tools, the MCP server of the client. */
@@ -202,10 +205,35 @@ export function chatReader(engine: 'claude-code' | 'opencode', emit: (event: Cha
     let buffer = '';
     let ended = false;
     let wrote = false;
+    /** What the harness said in a structured way: the tokens, a limit that refused the message, its error (3.0). */
+    const signals: HarnessSignals = {};
     /** The tools said as steps: their end is said too. */
     const shown = new Set<string>();
     const line = (raw: string) => {
         if (engine !== 'claude-code') {
+            // Its JSON events; a line that is not one (an older opencode) is its text.
+            let event: Record<string, any> | undefined;
+            if (raw.trim().startsWith('{')) {
+                try {
+                    event = JSON.parse(raw);
+                } catch {
+                    event = undefined;
+                }
+            }
+            if (event && typeof event.type === 'string') {
+                const before = signals.text?.length ?? 0;
+                readOpencodeEvent(event, signals);
+                if (event.type === 'text' && signals.text && signals.text.length > before) {
+                    emit({ type: 'text', text: signals.text.slice(before) });
+                    wrote = true;
+                } else if (event.type === 'reasoning' && typeof event.part?.text === 'string') {
+                    emit({ type: 'reasoning', text: event.part.text });
+                } else if (event.type === 'error') {
+                    ended = true;
+                    emit({ type: 'error', message: String(signals.errorMessage ?? 'error').slice(0, 500) });
+                }
+                return;
+            }
             const text = raw.replace(ESCAPES, '');
             if (text.trim() && !/^\s*>\s*(build|plan)\b/.test(text)) {
                 emit({ type: 'text', text: `${text}\n` });
@@ -219,6 +247,7 @@ export function chatReader(engine: 'claude-code' | 'opencode', emit: (event: Cha
         } catch {
             return;
         }
+        readClaudeEvent(event, signals);
         if (event.type === 'stream_event' && event.event?.type === 'content_block_delta' && event.event.delta?.type === 'text_delta') {
             emit({ type: 'text', text: String(event.event.delta.text ?? '') });
             wrote = true;
@@ -247,6 +276,8 @@ export function chatReader(engine: 'claude-code' | 'opencode', emit: (event: Cha
         }
     };
     return {
+        /** What the harness said in a structured way, so far. */
+        signals,
         push(chunk: string) {
             buffer += chunk;
             const lines = buffer.split('\n');
@@ -453,24 +484,32 @@ export class ServerChats {
                     reader.push(chunk);
                 });
                 if (!chat.stopped) reader.end(code, tail);
-                const until = !chat.stopped && !shown && ending?.type === 'error' ? outOfCredit(tail, this.now()) : undefined;
+                const credit = !chat.stopped && !shown && ending?.type === 'error' ? creditOf(reader.signals, tail, this.now()) : undefined;
+                const usage = reader.signals.usage;
                 this.deps.log('chat answered', {
                     tenant: this.deps.tenant, chat: id, ...chat.label, code, seconds: Math.round((this.now() - began) / 1000), account: account.id,
                     ...(chat.stopped ? { stopped: chat.stopped } : {}),
-                    ...(until ? { outOfCreditUntil: new Date(until).toISOString() } : {}),
+                    ...(usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens } : {}),
+                    ...(credit ? { outOfCreditUntil: new Date(credit.until).toISOString(), creditFrom: credit.from } : {}),
                     ...(code !== 0 && !chat.stopped ? { tail: tail.replace(/sk-ant-[A-Za-z0-9_-]+/g, '[token]').slice(-300) } : {}),
                 });
-                if (until !== undefined) {
+                // The outcome of the message (3.0): how it ended, its tokens, the account that paid, the model.
+                const outcome = (status: RunOutcome['status'], until?: number): RunOutcome => ({
+                    status, ...(usage ? { usage } : {}), paidBy: paidByOf(model.provider, account), model: candidate.model,
+                    ...(until ? { until: new Date(until).toISOString() } : {}),
+                });
+                if (credit !== undefined) {
                     // Out of credit: this account skipped (by the answers too) until it may have some again; the next one.
-                    this.deps.credit?.spent(accountKey(model.provider, account), until);
+                    this.deps.credit?.spent(accountKey(model.provider, account), credit.until);
                     if (index < usable.length - 1) continue;
                     // The last one: the client is told until when, to offer another model.
-                    emit({ type: 'error', message: `no-credit:${new Date(until).toISOString()}` });
+                    emit({ type: 'error', message: `no-credit:${new Date(credit.until).toISOString()}`, outcome: outcome('no-credit', credit.until) });
                     break;
                 }
-                if (chat.stopped === 'silent') emit({ type: 'error', message: 'silent' });
-                else if (chat.stopped === 'stopped' || chat.stopped === 'ended') emit({ type: 'done' });
-                else if (ending) emit(ending);
+                if (chat.stopped === 'silent') emit({ type: 'error', message: 'silent', outcome: outcome('failed') });
+                else if (chat.stopped === 'stopped' || chat.stopped === 'ended') emit({ type: 'done', outcome: outcome('stopped') });
+                else if (ending?.type === 'done') emit({ type: 'done', outcome: outcome('ok') });
+                else if (ending?.type === 'error') emit({ ...ending, outcome: outcome('failed') });
                 break;
             }
             chat.messages += 1;

@@ -75,7 +75,13 @@ export type RunnerPairingRequestView = { code: string; name: string; app?: strin
 export type RunnerHealth = { ok: boolean; version: string; chats: number; answering: number; completions: number; maxChats: number };
 
 export type RunnerCompletionRequest = { provider: RunnerProvider; model: string; prompt: string; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' };
-export type RunnerCompletion = { text: string; usage?: { inputTokens: number; outputTokens: number } };
+/** The tokens of a run; `inputTokens` holds those of the cache too. */
+export type RunnerUsage = { inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number; reasoningTokens?: number; costUsd?: number };
+/** Who paid for a run: the id of the account on the runner and its kind (never a key, a label or an email). */
+export type RunnerPaidBy = { provider: string; account: string; kind: 'subscription' | 'key' };
+/** The outcome of a run (3.0): how it ended, its tokens, the account that paid, the model; for `no-credit`, until when. */
+export type RunnerOutcome = { status: 'ok' | 'no-credit' | 'failed' | 'stopped'; usage?: RunnerUsage; paidBy?: RunnerPaidBy; model?: string; until?: string };
+export type RunnerCompletion = { text: string; usage?: RunnerUsage; outcome?: RunnerOutcome };
 
 export type RunnerChatTool = { name: string; description: string; inputSchema: Record<string, unknown>; endsTurn?: boolean };
 export type RunnerChatModel = { provider: string; model: string; variant?: string; name?: string; effort?: string };
@@ -84,8 +90,8 @@ export type RunnerChatEvent =
     | { type: 'reasoning'; text: string }
     | { type: 'step'; id: string; label: string; status: 'running' | 'done' }
     | { type: 'tool-call'; id: string; name: string; input: Record<string, unknown> }
-    | { type: 'done' }
-    | { type: 'error'; message: string };
+    | { type: 'done'; outcome?: RunnerOutcome }
+    | { type: 'error'; message: string; outcome?: RunnerOutcome };
 
 /** An error of the runner: its status and code (`no-credit`, `busy`…), and for `no-credit` until when. */
 export class RunnerError extends Error {
