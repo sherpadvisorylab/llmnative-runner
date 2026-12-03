@@ -2,6 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { AccountsRegistry } from './accounts.ts';
+import { DefaultsRegistry } from './defaults.ts';
 import { ServerChats, type ChatHost } from './chats.ts';
 import { ClaudeAccounts } from './claudeAccounts.ts';
 import { ServerCompletions } from './completions.ts';
@@ -43,6 +44,8 @@ export function adminTokenOf(file: string): string {
 export class Runtime {
     readonly registry: Registry;
     readonly accounts: AccountsRegistry;
+    /** 2.4: the model and the effort of each provider a tenant starts with. */
+    readonly defaults: DefaultsRegistry;
     readonly deps: RuntimeDeps;
     private readonly tenants = new Map<string, TenantRuntime>();
     private readonly adminToken: string;
@@ -56,6 +59,7 @@ export class Runtime {
         this.registry = new Registry(join(dir, 'registry.json'), deps.now);
         this.adminToken = adminTokenOf(join(dir, 'admin-token'));
         this.accounts = new AccountsRegistry(dir, deps.claude ?? ((file) => ClaudeAccounts.docker(file, deps.config.agentImage)));
+        this.defaults = new DefaultsRegistry(dir);
     }
 
     get config() {

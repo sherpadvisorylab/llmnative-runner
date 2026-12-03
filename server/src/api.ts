@@ -5,6 +5,7 @@ import { USER_ID, isAccountProvider, type AccountProvider, type Scope } from './
 import { ChatError, chatFilesOf } from './chats.ts';
 import { CompletionError, completionRequestOf, offerOf } from './completions.ts';
 import { contextOf, systemOf } from './launch.ts';
+import { isDefaultProvider, providerDefaultOf } from './defaults.ts';
 import { readMachine } from './machine.ts';
 import { CLAUDE_CODE, accountKey } from './providers.ts';
 import { PERMISSIONS, PROJECT_ID, RegistryError, type KeyRecord, type Permission } from './registry.ts';
@@ -521,6 +522,26 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 });
             }
             if (area === 'accounts') return await accounts(request, response, caller, rest);
+            // 2.4: the defaults of the tenant (model and effort of each provider), the same for every app of it:
+            // read by whoever uses the tenant, set by whoever administers its accounts.
+            if (area === 'defaults') {
+                const scope = scopeOf(request, caller);
+                const [provider, more] = rest;
+                if (!provider && request.method === 'GET') {
+                    need(caller, scope.user ? 'accounts' : 'accounts:tenant');
+                    return send(response, 200, { defaults: runtime.defaults.of(scope.tenant) });
+                }
+                if (provider && !more && request.method === 'PUT') {
+                    need(caller, 'accounts:tenant');
+                    if (scope.user || !isDefaultProvider(provider)) throw new HttpError(400, 'invalid');
+                    const value = providerDefaultOf(await json(request));
+                    if (!value) throw new HttpError(400, 'invalid');
+                    const defaults = runtime.defaults.set(scope.tenant, provider, value);
+                    runtime.deps.log('defaults set', { tenant: scope.tenant, provider, ...(value.model ? { model: value.model } : {}), ...(value.effort ? { effort: value.effort } : {}) });
+                    return send(response, 200, { defaults });
+                }
+                throw new HttpError(404, 'not found');
+            }
             if (area === 'models' && !rest.length && request.method === 'GET') {
                 const scope = scopeOf(request, caller);
                 const tenant = runtime.tenant(scope.tenant)!;

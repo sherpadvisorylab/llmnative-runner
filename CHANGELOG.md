@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.4.0] - 2026-12-03
+
+### Added
+- The defaults of a tenant (runner #3, step 3): for each provider the model and the effort a launch starts with, kept by
+  the runner so that every app of the organization reads the same. `GET /v1/defaults` (whoever uses the tenant: a person
+  with `accounts`, the tenant with `accounts:tenant`) and `PUT /v1/defaults/<provider> { model?, effort? }` (only the
+  tenant, with `accounts:tenant`; empty takes it away; a model or an effort that is not one is refused). Kept in
+  `tenants/<tenant>/defaults.json`, said in the log (`defaults set`). Client: `defaults.get()`, `defaults.set()`;
+  `forwardToRunner` lets `/v1/defaults` through.
+
 ## [2.3.0] - 2026-12-03
 
 ### Added

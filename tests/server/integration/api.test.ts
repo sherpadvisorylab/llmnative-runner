@@ -360,6 +360,26 @@ describe('the runner over HTTP', () => {
         expect((await call('POST', '/v1/chats/abcdef07/messages', { ...ana, body: { text: 'hi', model: { provider: 'opencode-go', model: 'kimi-k2' }, context: [1] } })).status).toBe(400);
     });
 
+    // 2.4 (runner #3, step 3): the defaults of the tenant, the same for every app of it.
+    it('the defaults of a tenant: read by whoever uses it, set by whoever administers its accounts, checked', async () => {
+        const { call, tenantKey, platformKey, lines } = await start();
+        const ana = { key: tenantKey, headers: { 'x-runner-user': 'ana' } };
+        const tenant = { key: platformKey, headers: { 'x-runner-tenant': 'acme' } };
+        expect((await call('GET', '/v1/defaults', ana)).json).toEqual({ defaults: {} });
+        // A person sets none (the defaults are the organization's).
+        expect((await call('PUT', '/v1/defaults/claude-code', { ...ana, body: { model: 'opus' } })).status).toBe(403);
+        const set = await call('PUT', '/v1/defaults/claude-code', { ...tenant, body: { model: 'opus', effort: 'high' } });
+        expect(set.json).toEqual({ defaults: { 'claude-code': { model: 'opus', effort: 'high' } } });
+        await call('PUT', '/v1/defaults/opencode-go', { ...tenant, body: { model: 'kimi-k2' } });
+        expect((await call('GET', '/v1/defaults', ana)).json.defaults).toEqual({ 'claude-code': { model: 'opus', effort: 'high' }, 'opencode-go': { model: 'kimi-k2' } });
+        expect(lines.some((line) => line.msg === 'defaults set' && line.provider === 'claude-code' && line.effort === 'high')).toBe(true);
+        // Not a default: refused; empty: taken away.
+        expect((await call('PUT', '/v1/defaults/claude-code', { ...tenant, body: { effort: 'extreme' } })).status).toBe(400);
+        expect((await call('PUT', '/v1/defaults/Not%20A%20Provider', { ...tenant, body: { model: 'x' } })).status).toBe(400);
+        expect((await call('PUT', '/v1/defaults/claude-code', { ...tenant, body: { model: 'bad model!' } })).status).toBe(400);
+        expect((await call('PUT', '/v1/defaults/opencode-go', { ...tenant, body: {} })).json.defaults).toEqual({ 'claude-code': { model: 'opus', effort: 'high' } });
+    });
+
     it('a chat belongs to its person: replies stream as JSON lines, others cannot reach it', async () => {
         const { call, tenantKey } = await start(() => ({
             output: [

@@ -74,6 +74,9 @@ export type RunnerPairingPoll = { status: 'pending' | 'denied' | 'expired' } | {
 export type RunnerPairingRequestView = { code: string; name: string; app?: string; project?: string; from?: string; createdAt: string; expiresAt: string };
 export type RunnerHealth = { ok: boolean; version: string; chats: number; answering: number; completions: number; maxChats: number };
 
+/** The default of a provider for a tenant (2.4). */
+export type RunnerProviderDefault = { model?: string; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' };
+export type RunnerDefaults = Record<string, RunnerProviderDefault>;
 /** The context of a launch (2.3): a few short fields (organization, project, memory, runId…), passed to the harness and the log. */
 export type RunnerLaunchContext = Record<string, string | number | boolean>;
 /** `context` and `system` (2.3): where the work is, and the system prompt apart from the message. */
@@ -269,6 +272,13 @@ export class RunnerClient {
     };
 
     // ── Accounts of the person (or of the tenant) ───────────────────────────────────────────────────────────
+    /** 2.4: the defaults of the tenant (model and effort of each provider), the same for every app of it. */
+    readonly defaults = {
+        get: async (): Promise<RunnerDefaults> => (await this.request<{ defaults: RunnerDefaults }>('GET', '/v1/defaults')).defaults,
+        /** Sets the default of a provider (who administers the accounts of the tenant); empty takes it away. */
+        set: async (provider: string, value: RunnerProviderDefault): Promise<RunnerDefaults> => (await this.request<{ defaults: RunnerDefaults }>('PUT', `/v1/defaults/${encodeURIComponent(provider)}`, value)).defaults,
+    };
+
     readonly accounts = {
         list: async (): Promise<{ scope: 'user' | 'tenant'; accounts: RunnerAccount[] }> => this.request('GET', '/v1/accounts'),
         /** The sign-in of a Claude subscription: open `url`, then give the code Anthropic shows to `finishClaudeLogin`. */
@@ -350,7 +360,7 @@ export class RunnerClient {
 // ── For the backend of a host ───────────────────────────────────────────────────────────────────────────────
 
 /** The routes the people of a tenant may reach through the backend of the host: never the platform ones. */
-const PERSON_ROUTES = /^\/v1\/(info|models|complete|accounts(\/[A-Za-z0-9_.:-]+){0,3}|chats(\/[a-f0-9]{8}(\/(messages|stop|calls\/[a-f0-9]{12}))?)?)$/;
+const PERSON_ROUTES = /^\/v1\/(info|models|complete|defaults|accounts(\/[A-Za-z0-9_.:-]+){0,3}|chats(\/[a-f0-9]{8}(\/(messages|stop|calls\/[a-f0-9]{12}))?)?)$/;
 
 export type RunnerProxyTarget = {
     /** The address of the runner of this tenant. */
