@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.3.0] - 2026-12-03
+
+### Added
+- The context of a launch (runner #3, step 2): `context` on `/v1/complete` and on a message of a chat, a few short fields
+  (organization, project, memory, runId…; at most 12, strings of 200 characters, 2 KB): passed to the harness in
+  `RUNNER_CONTEXT` and written in the log as labels (`organization`, `project`, `memory`, `runId`, `contextApp`,
+  `agent`), never read by the runner. A context that is not one is refused (`400 invalid`).
+- The system prompt of a launch: `system` (up to 200,000 characters), written in a file of the container and given to
+  the harness apart from the message: Claude Code `--append-system-prompt-file`, opencode the prompt of an agent of its
+  own (`--agent runner`). The instructions stay the same from one message to the next, so the cache of the provider
+  holds. Never written in the log.
+
 ## [2.2.0] - 2026-12-03
 
 ### Added

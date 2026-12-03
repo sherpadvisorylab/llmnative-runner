@@ -4,6 +4,7 @@ import { extname, join, normalize, sep } from 'node:path';
 import { USER_ID, isAccountProvider, type AccountProvider, type Scope } from './accounts.ts';
 import { ChatError, chatFilesOf } from './chats.ts';
 import { CompletionError, completionRequestOf, offerOf } from './completions.ts';
+import { contextOf, systemOf } from './launch.ts';
 import { readMachine } from './machine.ts';
 import { CLAUDE_CODE, accountKey } from './providers.ts';
 import { PERMISSIONS, PROJECT_ID, RegistryError, type KeyRecord, type Permission } from './registry.ts';
@@ -336,6 +337,10 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
             if (typeof model?.provider !== 'string' || typeof model.model !== 'string') throw new HttpError(400, 'invalid');
             const files = chatFilesOf(body.attachments);
             if (!files) throw new HttpError(400, 'invalid-files');
+            // 2.3: the context of the launch and its system prompt.
+            const context = contextOf(body.context);
+            const system = systemOf(body.system);
+            if (context === null || system === null) throw new HttpError(400, 'invalid');
             response.writeHead(200, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-cache, no-transform', 'x-accel-buffering': 'no' });
             // A line every 15 s while the harness thinks or waits for a tool: a reply silent for minutes would be cut
             // by what is in between.
@@ -351,7 +356,7 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 ...(typeof model.variant === 'string' ? { variant: model.variant } : {}),
                 ...(typeof model.name === 'string' ? { name: model.name } : {}),
                 ...(typeof model.effort === 'string' ? { effort: model.effort } : {}),
-            }, (event) => response.write(`${JSON.stringify(event)}\n`), files, body.tools).catch((error: Error) => {
+            }, (event) => response.write(`${JSON.stringify(event)}\n`), files, body.tools, { ...(context ? { context } : {}), ...(system ? { system } : {}) }).catch((error: Error) => {
                 response.write(`${JSON.stringify({ type: 'error', message: error.message })}\n`);
             });
             finished = true;

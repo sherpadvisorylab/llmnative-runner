@@ -3,6 +3,7 @@ import type { ChatHost, Keys } from './chats.ts';
 import { KEY_PROVIDERS, OPENCODE_GO, OPENCODE_ZEN } from './accounts.ts';
 import { CLAUDE_CODE, accountKey, candidateEnv, connectedAccounts, opencodeModel, type Candidate } from './providers.ts';
 import { creditOf, paidByOf, readClaudeEvent, readOpencodeEvent, readSignals, type HarnessSignals, type RunOutcome, type RunUsage } from './outcome.ts';
+import { SYSTEM_FILE, contextLabel, contextOf, opencodeConfigWith, systemOf, type LaunchContext } from './launch.ts';
 
 // One answer with an account of the runner (Claude Code, OpenCode Go/Zen, or an API key opencode runs): the prompt in, the text out. No tool: a short-lived
 // container of the image of the harnesses, removed at once. It runs with the accounts of the person (when the client
@@ -36,7 +37,8 @@ const NO_TOOLS = 'Edit Write NotebookEdit Bash WebFetch WebSearch Read Glob Grep
 /** opencode without tools that change or run anything, and without MCP servers. */
 const OPENCODE_CONFIG = JSON.stringify({ permission: { edit: 'deny', bash: 'deny', webfetch: 'deny' } });
 
-export type CompletionRequest = { provider: CompletionProvider; model: string; prompt: string; effort?: (typeof EFFORTS)[number] };
+/** `context` and `system` (2.3): where the work is, passed to the harness and the log; the system prompt apart. */
+export type CompletionRequest = { provider: CompletionProvider; model: string; prompt: string; effort?: (typeof EFFORTS)[number]; context?: LaunchContext; system?: string };
 /** `outcome` (3.0): how it ended, its tokens (with the cache), the account that paid, the model. */
 export type CompletionAnswer = { text: string; usage?: RunUsage; outcome?: RunOutcome };
 
@@ -57,28 +59,34 @@ export class CompletionError extends Error {
 export function completionRequestOf(body: unknown): CompletionRequest | undefined {
     const value = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
     const { provider, prompt, model, effort } = value;
+    const context = contextOf(value.context);
+    const system = systemOf(value.system);
+    if (context === null || system === null) return undefined;
     if (typeof provider !== 'string' || !(COMPLETION_PROVIDERS as readonly string[]).includes(provider)) return undefined;
     if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > COMPLETION_PROMPT_MAX) return undefined;
     if (typeof model !== 'string' || !MODEL_PATTERN.test(model) || model.includes('..')) return undefined;
     if (provider === CLAUDE_CODE && !(CLAUDE_CODE_MODELS as readonly string[]).includes(model) && !/^claude-[a-z0-9.-]+$/.test(model)) return undefined;
     if (effort !== undefined && !(EFFORTS as readonly unknown[]).includes(effort)) return undefined;
-    return { provider: provider as CompletionProvider, prompt, model, ...(effort ? { effort: effort as CompletionRequest['effort'] } : {}) };
+    return { provider: provider as CompletionProvider, prompt, model, ...(effort ? { effort: effort as CompletionRequest['effort'] } : {}), ...(context ? { context } : {}), ...(system ? { system } : {}) };
 }
 
 /** Claude Code once, on the prompt in its file (else in RUNNER_PROMPT), every tool refused, the subscription only. */
-export function completionScript(fromFile: boolean): string {
+export function completionScript(fromFile: boolean, system = false): string {
     const input = fromFile ? `cat ${PROMPT_FILE}` : `printf '%s' "$RUNNER_PROMPT"`;
-    return `cd /tmp && ${input} | env -u ANTHROPIC_API_KEY -u RUNNER_PROMPT DISABLE_AUTOUPDATER=1 claude -p --output-format stream-json --verbose --model "$RUNNER_MODEL"\${RUNNER_EFFORT:+ --effort "$RUNNER_EFFORT"} --disallowedTools ${NO_TOOLS}`;
+    // The system prompt (2.3) from its file, apart from the message.
+    const instructions = system ? ` --append-system-prompt-file ${SYSTEM_FILE}` : '';
+    return `cd /tmp && ${input} | env -u ANTHROPIC_API_KEY -u RUNNER_PROMPT DISABLE_AUTOUPDATER=1 claude -p --output-format stream-json --verbose --model "$RUNNER_MODEL"\${RUNNER_EFFORT:+ --effort "$RUNNER_EFFORT"}${instructions} --disallowedTools ${NO_TOOLS}`;
 }
 
 /**
  * opencode once with OpenCode Go, without tools nor MCP: the prompt as its message (from its file when it is
  * written there), or the file attached when the prompt is too long for one argument.
  */
-export function opencodeCompletionScript(fromFile: boolean, attach: boolean): string {
+export function opencodeCompletionScript(fromFile: boolean, attach: boolean, system = false): string {
     const message = !fromFile ? '"$RUNNER_PROMPT"' : attach ? `-f ${PROMPT_FILE} "Answer the request in the attached file."` : `"$(cat ${PROMPT_FILE})"`;
     // Its JSON events (3.0): the text, the tokens and the cost of each step, an error said as one.
-    return `cd /tmp && env -u RUNNER_PROMPT opencode run --format json --model "$RUNNER_MODEL"\${RUNNER_VARIANT:+ --variant "$RUNNER_VARIANT"} ${message}`;
+    // The system prompt (2.3): the prompt of an agent of its own (see opencodeConfigWith).
+    return `cd /tmp && env -u RUNNER_PROMPT opencode run --format json${system ? ' --agent runner' : ''} --model "$RUNNER_MODEL"\${RUNNER_VARIANT:+ --variant "$RUNNER_VARIANT"} ${message}`;
 }
 
 /** The answer in the stream-json of Claude Code: its result event, with the tokens it used. */
@@ -193,7 +201,16 @@ export class ServerCompletions {
             if (fromFile) await this.deps.host.write!(container, PROMPT_FILE, Buffer.from(request.prompt, 'utf8')).catch(() => {
                 throw new CompletionError('failed', 502);
             });
-            const script = claude ? completionScript(fromFile) : opencodeCompletionScript(fromFile, Buffer.byteLength(request.prompt, 'utf8') > OPENCODE_ARGUMENT_MAX);
+            // The system prompt in its file: a host that cannot write one cannot take it.
+            const system = !!request.system;
+            if (system) {
+                if (!this.deps.host.write) throw new CompletionError('invalid', 400);
+                await this.deps.host.write(container, SYSTEM_FILE, Buffer.from(request.system!, 'utf8')).catch(() => {
+                    throw new CompletionError('failed', 502);
+                });
+            }
+            const script = claude ? completionScript(fromFile, system) : opencodeCompletionScript(fromFile, Buffer.byteLength(request.prompt, 'utf8') > OPENCODE_ARGUMENT_MAX, system);
+            const opencodeConfig = JSON.stringify(opencodeConfigWith(JSON.parse(OPENCODE_CONFIG) as Record<string, unknown>, system));
             for (const account of usable) {
                 const candidate: Candidate = { provider: request.provider, model, name: model, account };
                 const keys = candidateEnv(candidate, claude ? request.effort : undefined, env);
@@ -203,7 +220,11 @@ export class ServerCompletions {
                     timedOut = true;
                     void this.deps.host.interrupt?.(container);
                 }, this.deps.timeoutMs ?? COMPLETION_TIMEOUT_MS);
-                const variables = { ...keys, ...(claude ? {} : { OPENCODE_CONFIG_CONTENT: OPENCODE_CONFIG }), ...(fromFile ? {} : { RUNNER_PROMPT: request.prompt }) };
+                const variables = {
+                    ...keys, ...(claude ? {} : { OPENCODE_CONFIG_CONTENT: opencodeConfig }), ...(fromFile ? {} : { RUNNER_PROMPT: request.prompt }),
+                    // The context of the launch (2.3), for the harness and what runs in it; the runner does not read it.
+                    ...(request.context ? { RUNNER_CONTEXT: JSON.stringify(request.context) } : {}),
+                };
                 const code = await this.deps.host.exec(container, script, variables, (chunk) => {
                     output = (output + chunk).slice(-2_000_000);
                 }).finally(() => clearTimeout(timer));
@@ -226,7 +247,7 @@ export class ServerCompletions {
                 const credit = answer || timedOut ? undefined : creditOf(signals, output, this.now());
                 // Never the prompt nor the answer nor the key: which key, which model, how it went, how long, the tokens.
                 this.deps.log('completion', {
-                    tenant: this.deps.tenant, key: who.key, ...(who.user ? { user: who.user } : {}), ...who.label, provider: request.provider, model, seconds, code, account: account.id,
+                    tenant: this.deps.tenant, key: who.key, ...(who.user ? { user: who.user } : {}), ...who.label, ...contextLabel(request.context), provider: request.provider, model, seconds, code, account: account.id,
                     ...(timedOut ? { timeout: true } : {}),
                     ...(signals.usage ? { inputTokens: signals.usage.inputTokens, outputTokens: signals.usage.outputTokens } : {}),
                     ...(credit ? { outOfCreditUntil: new Date(credit.until).toISOString(), creditFrom: credit.from } : {}),

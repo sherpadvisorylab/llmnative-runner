@@ -74,7 +74,10 @@ export type RunnerPairingPoll = { status: 'pending' | 'denied' | 'expired' } | {
 export type RunnerPairingRequestView = { code: string; name: string; app?: string; project?: string; from?: string; createdAt: string; expiresAt: string };
 export type RunnerHealth = { ok: boolean; version: string; chats: number; answering: number; completions: number; maxChats: number };
 
-export type RunnerCompletionRequest = { provider: RunnerProvider; model: string; prompt: string; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' };
+/** The context of a launch (2.3): a few short fields (organization, project, memory, runId…), passed to the harness and the log. */
+export type RunnerLaunchContext = Record<string, string | number | boolean>;
+/** `context` and `system` (2.3): where the work is, and the system prompt apart from the message. */
+export type RunnerCompletionRequest = { provider: RunnerProvider; model: string; prompt: string; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'; context?: RunnerLaunchContext; system?: string };
 /** The tokens of a run; `inputTokens` holds those of the cache too. */
 export type RunnerUsage = { inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number; reasoningTokens?: number; costUsd?: number };
 /** Who paid for a run: the id of the account on the runner and its kind (never a key, a label or an email). */
@@ -301,7 +304,7 @@ export class RunnerClient {
         start: (id: string, tools?: RunnerChatTool[]): Promise<{ id: string }> => this.request('POST', '/v1/chats', { id, ...(tools ? { tools } : {}) }),
         /** A message: its events as they come. Aborting the signal stops the harness. */
         /** With `tools` (2.1) the tools of the chat become these, for this message and the next ones; without, they stay. */
-        send: (id: string, message: { text: string; model: RunnerChatModel; attachments?: Array<{ name: string; mimeType: string; base64: string }>; tools?: RunnerChatTool[] }, signal?: AbortSignal): AsyncIterable<RunnerChatEvent> =>
+        send: (id: string, message: { text: string; model: RunnerChatModel; attachments?: Array<{ name: string; mimeType: string; base64: string }>; tools?: RunnerChatTool[]; context?: RunnerLaunchContext; system?: string }, signal?: AbortSignal): AsyncIterable<RunnerChatEvent> =>
             this.stream(`/v1/chats/${encodeURIComponent(id)}/messages`, message, signal),
         answerCall: async (id: string, callId: string, answer: { result?: unknown; isError?: boolean }): Promise<boolean> =>
             (await this.request<{ answered: boolean }>('POST', `/v1/chats/${encodeURIComponent(id)}/calls/${encodeURIComponent(callId)}`, answer)).answered,

@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { CLAUDE_CODE, accountKey, candidateEnv, connectedAccounts, opencodeModel, type Candidate } from './providers.ts';
 import { creditOf, paidByOf, readClaudeEvent, readOpencodeEvent, type HarnessSignals, type RunOutcome } from './outcome.ts';
+import { SYSTEM_FILE, contextLabel, opencodeConfigWith, type LaunchContext } from './launch.ts';
 
 // The chats of a client with a harness on the runner: Claude Code or opencode, with the accounts of the person (or
 // of the tenant). One container per chat; each message runs the harness in it, continuing the conversation of the
@@ -159,32 +160,34 @@ export function dockerChatHost(command = 'docker', network?: string, limits: { m
  * written from RUNNER_MCP (the token of the chat never on a command line), for opencode its configuration in
  * OPENCODE_CONFIG_CONTENT. opencode takes a message too long for an argument as an attached file.
  */
-export function chatScript(engine: 'claude-code' | 'opencode', continued: boolean, tools = false, input: 'env' | 'file' | 'attach' = 'env'): string {
+export function chatScript(engine: 'claude-code' | 'opencode', continued: boolean, tools = false, input: 'env' | 'file' | 'attach' = 'env', system = false): string {
     if (engine === 'claude-code') {
         // The subscription, never an API key; the prompt from stdin (the list of tools would take it).
         const mcp = tools ? `umask 077 && printf '%s' "$RUNNER_MCP" > /tmp/tools-mcp.json && ` : '';
         const allow = tools ? ' --mcp-config /tmp/tools-mcp.json --allowedTools mcp__tools' : '';
         const message = input === 'env' ? `printf '%s' "$RUNNER_PROMPT"` : `cat ${CHAT_MESSAGE_FILE}`;
         // The files of the messages are outside the folder of the chat: Claude Code reads only where it is let (--add-dir).
-        return `mkdir -p ${CHAT_FILES_DIR} ${CHAT_WORK_DIR} && cd ${CHAT_WORK_DIR} && ${mcp}${message} | env -u ANTHROPIC_API_KEY -u RUNNER_MCP DISABLE_AUTOUPDATER=1 claude -p --output-format stream-json --verbose --include-partial-messages --model "$RUNNER_MODEL"\${RUNNER_EFFORT:+ --effort "$RUNNER_EFFORT"}${continued ? ' --continue' : ''}${allow} --add-dir ${CHAT_FILES_DIR} --disallowedTools Edit Write NotebookEdit Bash`;
+        // The system prompt of the message (2.3) from its file, apart from the message.
+        const instructions = system ? ` --append-system-prompt-file ${SYSTEM_FILE}` : '';
+        return `mkdir -p ${CHAT_FILES_DIR} ${CHAT_WORK_DIR} && cd ${CHAT_WORK_DIR} && ${mcp}${message} | env -u ANTHROPIC_API_KEY -u RUNNER_MCP DISABLE_AUTOUPDATER=1 claude -p --output-format stream-json --verbose --include-partial-messages --model "$RUNNER_MODEL"\${RUNNER_EFFORT:+ --effort "$RUNNER_EFFORT"}${continued ? ' --continue' : ''}${instructions}${allow} --add-dir ${CHAT_FILES_DIR} --disallowedTools Edit Write NotebookEdit Bash`;
     }
     const message = input === 'env' ? '"$RUNNER_PROMPT"' : input === 'attach' ? `-f ${CHAT_MESSAGE_FILE} "Answer the message in the attached file."` : `"$(cat ${CHAT_MESSAGE_FILE})"`;
     // Its JSON events (3.0): the text part by part, the tokens of each step, an error said as one.
-    return `mkdir -p ${CHAT_WORK_DIR} && cd ${CHAT_WORK_DIR} && opencode run --format json --model "$RUNNER_MODEL"\${RUNNER_VARIANT:+ --variant "$RUNNER_VARIANT"}${continued ? ' --continue' : ''} ${message}`;
+    return `mkdir -p ${CHAT_WORK_DIR} && cd ${CHAT_WORK_DIR} && opencode run --format json${system ? ' --agent runner' : ''} --model "$RUNNER_MODEL"\${RUNNER_VARIANT:+ --variant "$RUNNER_VARIANT"}${continued ? ' --continue' : ''} ${message}`;
 }
 
 /** The variables of a message that give the harness its permissions and, with tools, the MCP server of the client. */
-export function chatConfig(engine: 'claude-code' | 'opencode', tools: { list: ChatTool[]; url: string; token: string } | undefined): Record<string, string> {
+export function chatConfig(engine: 'claude-code' | 'opencode', tools: { list: ChatTool[]; url: string; token: string } | undefined, system = false): Record<string, string> {
     // The harness sees the tools as MCP has them; what the runner keeps of them (endsTurn) stays here.
     const environment = tools ? { RUNNER_TOOLS: JSON.stringify(tools.list.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))), RUNNER_TOOLS_URL: tools.url, RUNNER_TOOLS_TOKEN: tools.token } : undefined;
     if (engine === 'claude-code') {
         return environment ? { RUNNER_MCP: JSON.stringify({ mcpServers: { tools: { command: 'node', args: [MCP_SCRIPT], env: environment } } }) } : {};
     }
     return {
-        OPENCODE_CONFIG_CONTENT: JSON.stringify({
+        OPENCODE_CONFIG_CONTENT: JSON.stringify(opencodeConfigWith({
             permission: { edit: 'deny', bash: 'deny' },
             ...(environment ? { mcp: { tools: { type: 'local', command: ['node', MCP_SCRIPT], environment } } } : {}),
-        }),
+        }, system)),
     };
 }
 
@@ -405,7 +408,7 @@ export class ServerChats {
      * (2.1) the tools of the chat become these, for this message and the next ones (the person moved to another page
      * of the app); without, the chat keeps the ones it had.
      */
-    async send(id: string, text: string, model: ChatModel, emit: (event: ChatEvent) => void, files: ChatFile[] = [], tools?: unknown): Promise<void> {
+    async send(id: string, text: string, model: ChatModel, emit: (event: ChatEvent) => void, files: ChatFile[] = [], tools?: unknown, launch: { context?: LaunchContext; system?: string } = {}): Promise<void> {
         const chat = this.chats.get(id);
         if (!chat) throw new ChatError('no-chat', 404);
         if (chat.busy) throw new ChatError('busy', 409);
@@ -440,6 +443,17 @@ export class ServerChats {
         chat.emit = emit;
         chat.lastActive = this.now();
         const offered = chat.tools.length && this.deps.toolsUrl ? { list: chat.tools, url: this.deps.toolsUrl(chat.id), token: chat.token } : undefined;
+        // The system prompt of the message (2.3) in its file; a host that cannot write one cannot take it.
+        const system = !!launch.system;
+        if (system) {
+            try {
+                if (!this.deps.host.write) throw new Error('no write');
+                await this.deps.host.write(chat.container, SYSTEM_FILE, Buffer.from(launch.system!, 'utf8'));
+            } catch {
+                chat.busy = false;
+                throw new ChatError(this.deps.host.write ? 'failed' : 'invalid', this.deps.host.write ? 502 : 400);
+            }
+        }
         // The message in a file of the container (read by the harness), never in a variable when it is long or the
         // container can take a file: the brief of an agent may be far longer than a variable of the environment holds.
         let input: 'env' | 'file' | 'attach' = 'env';
@@ -454,7 +468,7 @@ export class ServerChats {
         }
         // Each message said in the log: where it runs, how it ended and how long it took. Never what it says.
         const began = this.now();
-        this.deps.log('chat message', { tenant: this.deps.tenant, chat: id, ...chat.label, provider: model.provider, model: model.model, ...(effort ? { effort } : {}), ...(model.variant ? { variant: model.variant } : {}) });
+        this.deps.log('chat message', { tenant: this.deps.tenant, chat: id, ...chat.label, ...contextLabel(launch.context), provider: model.provider, model: model.model, ...(effort ? { effort } : {}), ...(model.variant ? { variant: model.variant } : {}) });
         // A harness that says nothing for long, no call of the client waiting for the person, is stuck: stopped, and said.
         let heard = this.now();
         chat.stopped = undefined;
@@ -478,7 +492,7 @@ export class ServerChats {
                         emit(event);
                     }
                 });
-                const code = await this.deps.host.exec(chat.container, chatScript(engine, chat.messages > 0, !!offered, input), { ...keys, ...chatConfig(engine, offered), ...(input === 'env' ? { RUNNER_PROMPT: text } : {}) }, (chunk) => {
+                const code = await this.deps.host.exec(chat.container, chatScript(engine, chat.messages > 0, !!offered, input, system), { ...keys, ...chatConfig(engine, offered, system), ...(input === 'env' ? { RUNNER_PROMPT: text } : {}), ...(launch.context ? { RUNNER_CONTEXT: JSON.stringify(launch.context) } : {}) }, (chunk) => {
                     heard = this.now();
                     tail = (tail + chunk).slice(-4000);
                     reader.push(chunk);

@@ -20,6 +20,7 @@ type Answer = (exec: Exec) => { output: string; code?: number } | Promise<{ outp
 
 function fakeHost(answer: Answer) {
     const execs: Exec[] = [];
+    const writes: Array<{ container: string; path: string; text: string }> = [];
     const containers = new Set<string>();
     const host: ChatHost = {
         async start(name) { containers.add(name); },
@@ -31,10 +32,10 @@ function fakeHost(answer: Answer) {
             return code;
         },
         async remove(name) { containers.delete(name); },
-        async write() {},
+        async write(container, path, data) { writes.push({ container, path, text: Buffer.from(data).toString('utf8') }); },
         async interrupt() {},
     };
-    return { host, execs, containers };
+    return { host, execs, writes, containers };
 }
 
 const claudeResult = (text: string) => `${JSON.stringify({ type: 'result', result: text, usage: { input_tokens: 10, output_tokens: 5 } })}\n`;
@@ -315,6 +316,48 @@ describe('the runner over HTTP', () => {
         const ended = await both.call('POST', '/v1/chats/abcdef06/messages', { key: both.tenantKey, headers: { 'x-runner-user': 'ana' }, body: { text: 'hello', model: { provider: 'claude-code', model: 'sonnet' } } });
         const last = ended.text.trim().split('\n').map((line) => JSON.parse(line)).at(-1);
         expect(last).toMatchObject({ type: 'error', message: `no-credit:${new Date(resets * 1000).toISOString()}`, outcome: { status: 'no-credit', until: new Date(resets * 1000).toISOString(), paidBy: { provider: 'claude-code', kind: 'subscription' } } });
+    });
+
+    // 2.3 (runner #3): the context of a launch and its system prompt.
+    it('a launch brings its context to the harness and the log, and its system prompt apart from the message', async () => {
+        const { call, tenantKey, fake, lines } = await start();
+        const ana = { key: tenantKey, headers: { 'x-runner-user': 'ana' } };
+        await call('POST', '/v1/accounts/claude-code', { ...ana, body: { token: TOKEN(1) } });
+        const context = { organization: 'consuletica', project: 'crm', memory: 'consuletica:crm', runId: 'r-42' };
+        const answer = await call('POST', '/v1/complete', { ...ana, body: { provider: 'claude-code', model: 'sonnet', prompt: 'the input', system: 'You classify leads.', context } });
+        expect(answer.status).toBe(200);
+        const exec = fake.execs.at(-1)!;
+        expect(exec.script).toContain('--append-system-prompt-file /tmp/runner-system.txt');
+        expect(JSON.parse(exec.env.RUNNER_CONTEXT)).toEqual(context);
+        expect(fake.writes.find((write) => write.path === '/tmp/runner-system.txt')?.text).toBe('You classify leads.');
+        expect(fake.writes.find((write) => write.path !== '/tmp/runner-system.txt')?.text).toBe('the input');
+        expect(lines.find((line) => line.msg === 'completion')).toMatchObject({ organization: 'consuletica', project: 'crm', memory: 'consuletica:crm', runId: 'r-42' });
+        expect(JSON.stringify(lines)).not.toContain('You classify leads.');
+
+        // Without them, nothing of the kind.
+        await call('POST', '/v1/complete', { ...ana, body: { provider: 'claude-code', model: 'sonnet', prompt: 'hi' } });
+        expect(fake.execs.at(-1)!.script).not.toContain('--append-system-prompt-file');
+        expect(fake.execs.at(-1)!.env.RUNNER_CONTEXT).toBeUndefined();
+
+        // A context too big, or not a few short fields, is refused.
+        expect((await call('POST', '/v1/complete', { ...ana, body: { provider: 'claude-code', model: 'sonnet', prompt: 'hi', context: { note: 'x'.repeat(300) } } })).status).toBe(400);
+        expect((await call('POST', '/v1/complete', { ...ana, body: { provider: 'claude-code', model: 'sonnet', prompt: 'hi', context: { nested: { a: 1 } } } })).status).toBe(400);
+        expect((await call('POST', '/v1/complete', { ...ana, body: { provider: 'claude-code', model: 'sonnet', prompt: 'hi', system: 42 } })).status).toBe(400);
+    });
+
+    it('in a chat on opencode, the system prompt is the prompt of an agent of its own', async () => {
+        const { call, tenantKey, fake } = await start(() => ({ output: '{"type":"text","part":{"type":"text","text":"ok"}}\n' }));
+        const ana = { key: tenantKey, headers: { 'x-runner-user': 'ana' } };
+        await call('POST', '/v1/accounts/opencode-go', { ...ana, body: { key: 'ocg-key-12345678' } });
+        await call('POST', '/v1/chats', { ...ana, body: { id: 'abcdef07' } });
+        const reply = await call('POST', '/v1/chats/abcdef07/messages', { ...ana, body: { text: 'hello', model: { provider: 'opencode-go', model: 'kimi-k2' }, system: 'Answer in Italian.', context: { organization: 'demo' } } });
+        expect(reply.status).toBe(200);
+        const exec = fake.execs.at(-1)!;
+        expect(exec.script).toContain('--agent runner');
+        expect(JSON.parse(exec.env.OPENCODE_CONFIG_CONTENT).agent).toEqual({ runner: { mode: 'primary', prompt: '{file:/tmp/runner-system.txt}' } });
+        expect(fake.writes.find((write) => write.path === '/tmp/runner-system.txt')?.text).toBe('Answer in Italian.');
+        expect(JSON.parse(exec.env.RUNNER_CONTEXT)).toEqual({ organization: 'demo' });
+        expect((await call('POST', '/v1/chats/abcdef07/messages', { ...ana, body: { text: 'hi', model: { provider: 'opencode-go', model: 'kimi-k2' }, context: [1] } })).status).toBe(400);
     });
 
     it('a chat belongs to its person: replies stream as JSON lines, others cannot reach it', async () => {
