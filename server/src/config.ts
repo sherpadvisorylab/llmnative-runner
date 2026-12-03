@@ -8,6 +8,8 @@ export interface RunnerConfig {
     agentImage: string;
     /** The release of the runner, baked in its image. */
     version: string;
+    /** 2.5: the variable of the version in the .env of the install, which an update sets (an image FROM this one may name its own). */
+    updateVariable: string;
     /** Its public address (https://runner.example.com), for what it tells clients. */
     publicUrl?: string;
     /** Chats open at once per tenant, and on the whole runner. */
@@ -41,6 +43,7 @@ export function readConfig(env: Vars = process.env): RunnerConfig {
     return {
         port: positive(env, 'PORT', 8080),
         dataDir: (env.DATA_DIR || '/data').replace(/\/+$/, ''),
+        updateVariable: /^[A-Z][A-Z0-9_]{0,63}$/.test(env.RUNNER_UPDATE_VARIABLE ?? '') ? env.RUNNER_UPDATE_VARIABLE! : 'RUNNER_VERSION',
         agentImage: env.AGENT_IMAGE || `ghcr.io/sherpadvisorylab/llmnative-runner-agent:${version === 'dev' ? 'latest' : version}`,
         version,
         ...(env.PUBLIC_URL ? { publicUrl: env.PUBLIC_URL.replace(/\/+$/, '') } : {}),

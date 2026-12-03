@@ -1,3 +1,4 @@
+import { Updater } from './update.ts';
 import { spawn } from 'node:child_process';
 import { hostname } from 'node:os';
 import { createRunnerServer } from './api.ts';
@@ -64,6 +65,11 @@ async function main() {
         log,
         // The containers reach this one by its name on the same network; outside Docker, chats run without tools.
         ...(network ? { toolsBase: `http://${hostname()}:${config.port}` } : {}),
+        // 2.5: the update by itself, through a helper container (update.ts).
+        updater: new Updater({
+            dataDir: config.dataDir, version: config.version, container: hostname(), variable: config.updateVariable, port: config.port, log,
+            agentRepository: config.agentImage.replace(/:[^/:]+$/, ''),
+        }),
     });
     // The modules of the image (an image FROM llmnative-runner that adds them): each with the runner as it is.
     runtime.modules = await startModules(await loadModules(config.modules, log), () => ({

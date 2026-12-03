@@ -55,9 +55,15 @@ export type RunnerTenantMigration = {
 export type RunnerPlatformScope = string | { app?: string; project?: string };
 const scopeOf = (scope?: RunnerPlatformScope) => (typeof scope === 'string' ? { project: scope } : { ...(scope?.app ? { app: scope.app } : {}), ...(scope?.project ? { project: scope.project } : {}) });
 
+/** An update of the runner by itself (2.5): running, done, or failed with why (the previous version back). */
+export type RunnerUpdate = { status: 'running' | 'done' | 'failed'; from: string; to: string; at: string; error?: 'pull' | 'unhealthy' | 'start' };
+
 export type RunnerStatus = {
     version: string;
     agentImage: string;
+    /** 2.5: whether it can update itself (a compose install), and how its last update went. */
+    updatable?: boolean;
+    update?: RunnerUpdate;
     url?: string;
     /** The app of the platform key asking (2.0): the tenants listed are those it sees. */
     app?: string;
@@ -255,6 +261,9 @@ export class RunnerClient {
     // ── Platform key ────────────────────────────────────────────────────────────────────────────────────────
     readonly platform = {
         status: (): Promise<RunnerStatus> => this.request('GET', '/v1/platform/status'),
+        /** 2.5: the runner updates itself to `version` (refused: busy, running, same, not-compose…); then `updateState`. */
+        update: async (version: string): Promise<RunnerUpdate> => (await this.request<{ update: RunnerUpdate }>('POST', '/v1/platform/update', { version })).update,
+        updateState: async (): Promise<RunnerUpdate | null> => (await this.request<{ update: RunnerUpdate | null }>('GET', '/v1/platform/update')).update,
         tenants: async (): Promise<RunnerTenant[]> => (await this.request<{ tenants: RunnerTenant[] }>('GET', '/v1/platform/tenants')).tenants,
         /**
          * A tenant, with its first project key unless `key: false` (seen once: keep it in the backend). An organization

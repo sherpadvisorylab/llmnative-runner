@@ -9,6 +9,7 @@ import type { ChatHost } from '../../../server/src/chats.ts';
 import { ClaudeAccounts } from '../../../server/src/claudeAccounts.ts';
 import { readConfig } from '../../../server/src/config.ts';
 import { Runtime } from '../../../server/src/runtime.ts';
+import { Updater } from '../../../server/src/update.ts';
 
 // The API end to end over HTTP, the containers of the harnesses faked: what each one is given, and what it prints.
 
@@ -53,6 +54,13 @@ async function start(answer: Answer = () => ({ output: claudeResult('hello') }))
         log: (msg, details) => lines.push({ msg, ...details }),
         claude: (file) => new ClaudeAccounts(file, () => { throw new Error('no CLI'); }),
         toolsBase: 'http://runner:8080',
+        // 2.5: the update by itself, with a Docker that only answers (see update.test.ts for the helper).
+        updater: new Updater({
+            dataDir, version: '1.0.0', container: 'runner-1', variable: 'RUNNER_VERSION', port: 8080, log: (msg, details) => lines.push({ msg, ...details }),
+            run: async (_command, args) => (args[0] === 'inspect'
+                ? { code: 0, output: [JSON.stringify({ 'com.docker.compose.project.working_dir': '/opt/r', 'com.docker.compose.service': 'runner' }), JSON.stringify([{ Type: 'volume', Name: 'r_data', Destination: '/data' }]), JSON.stringify({ r_default: {} })].join('|') }
+                : { code: 0, output: 'id\n' }),
+        }),
     });
     const server = createRunnerServer(runtime);
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -378,6 +386,22 @@ describe('the runner over HTTP', () => {
         expect((await call('PUT', '/v1/defaults/Not%20A%20Provider', { ...tenant, body: { model: 'x' } })).status).toBe(400);
         expect((await call('PUT', '/v1/defaults/claude-code', { ...tenant, body: { model: 'bad model!' } })).status).toBe(400);
         expect((await call('PUT', '/v1/defaults/opencode-go', { ...tenant, body: {} })).json.defaults).toEqual({ 'claude-code': { model: 'opus', effort: 'high' } });
+    });
+
+    // 2.5 (runner #3, step 4): the update by itself, asked by a platform key.
+    it('a platform key starts the update of the runner and reads how it goes; a person or a tenant cannot', async () => {
+        const { call, platformKey, tenantKey } = await start();
+        const platform = { key: platformKey };
+        expect((await call('GET', '/v1/platform/status', platform)).json).toMatchObject({ version: '1.0.0', updatable: true });
+        expect((await call('POST', '/v1/platform/update', { key: tenantKey, body: { version: '2.0.0' } })).status).toBe(403);
+        expect((await call('POST', '/v1/platform/update', { ...platform, body: { version: 'latest' } })).status).toBe(400);
+        expect((await call('POST', '/v1/platform/update', { ...platform, body: { version: '1.0.0' } })).json).toEqual({ error: 'same' });
+        const started = await call('POST', '/v1/platform/update', { ...platform, body: { version: '2.0.0' } });
+        expect(started.status).toBe(202);
+        expect(started.json.update).toMatchObject({ status: 'running', from: '1.0.0', to: '2.0.0' });
+        expect((await call('GET', '/v1/platform/update', platform)).json.update).toMatchObject({ status: 'running', to: '2.0.0' });
+        expect((await call('GET', '/v1/platform/status', platform)).json.update).toMatchObject({ status: 'running' });
+        expect((await call('POST', '/v1/platform/update', { ...platform, body: { version: '2.0.1' } })).json).toEqual({ error: 'running' });
     });
 
     it('a chat belongs to its person: replies stream as JSON lines, others cannot reach it', async () => {

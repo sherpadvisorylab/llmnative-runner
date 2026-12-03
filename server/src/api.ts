@@ -25,7 +25,8 @@ import type { Runtime } from './runtime.ts';
 //   GET  /v1/admin/grants, POST …/<id>/approve|deny      (admin token) apps asking for an organization another app made
 //   PUT|DELETE /v1/admin/tenants/<id>/platforms/<key>    (admin token) a platform key sees a tenant, or no longer
 //   POST /v1/admin/migrate-tenants                       (admin token) 2.0: `<app>-<org>` → `<org>` (`apply`, `map`)
-//   GET  /v1/platform/status                             (platform) version, load, machine, tenants
+//   GET  /v1/platform/status                             (platform) version, load, machine, tenants, update
+//   GET|POST /v1/platform/update                         (platform) the last update; start one { version } (2.5)
 //   GET|POST /v1/platform/tenants, DELETE …/<id>         (platform) tenants
 //   GET|POST /v1/platform/tenants/<id>/keys, DELETE …/<key>  (platform) project keys of a tenant
 //   GET|DELETE /v1/platform/keys[/<id>]                  (platform) platform keys
@@ -183,7 +184,23 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 ...(caller.kind === 'platform' && caller.key.app ? { app: caller.key.app } : {}),
                 ...(caller.kind === 'platform' && caller.key.project ? { project: caller.key.project } : {}),
                 tenants: tenantsOf(caller).map((tenant) => ({ ...tenant, usersWithAccounts: runtime.usersWithAccounts(tenant.id) })),
+                // 2.5: whether it can update itself, and how its last update went.
+                updatable: !!runtime.deps.updater,
+                ...(runtime.deps.updater?.last() ? { update: runtime.deps.updater.last() } : {}),
             });
+        }
+        // 2.5: the update of the runner by itself, asked by a platform key (an admin of an app).
+        if (what === 'update' && !id) {
+            const updater = runtime.deps.updater;
+            if (request.method === 'GET') return send(response, 200, { update: updater?.last() ?? null });
+            if (request.method === 'POST') {
+                if (!updater) throw new HttpError(409, 'not-compose');
+                const body = await json(request);
+                const load = runtime.load();
+                const started = await updater.start(String(body.version ?? ''), load.answering > 0 || load.completions > 0);
+                if (!started.ok) throw new HttpError(started.error === 'invalid' ? 400 : started.error === 'helper' ? 502 : 409, started.error);
+                return send(response, 202, { update: started.outcome });
+            }
         }
         if (what === 'tenants') {
             if (!id && request.method === 'GET') return send(response, 200, { tenants: tenantsOf(caller) });

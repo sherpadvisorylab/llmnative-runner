@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { dirname, join } from 'node:path';
 import { AccountsRegistry } from './accounts.ts';
 import { DefaultsRegistry } from './defaults.ts';
+import type { Updater } from './update.ts';
 import { ServerChats, type ChatHost } from './chats.ts';
 import { ClaudeAccounts } from './claudeAccounts.ts';
 import { ServerCompletions } from './completions.ts';
@@ -26,6 +27,8 @@ export type RuntimeDeps = {
     claude?: (file: string) => ClaudeAccounts;
     /** Where the containers call the tools of a chat back, from inside the network; none: chats without tools. */
     toolsBase?: string;
+    /** 2.5: the update of the runner by itself; none: updates by hand only. */
+    updater?: Updater;
     now?: () => number;
 };
 

@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.5.0] - 2026-12-03
+
+### Added
+- The runner updates itself (runner #3, step 4), on the request of a platform key: `POST /v1/platform/update { version }`
+  (202; refused when it is not a version, the one running, work in progress, another update running, or an install it
+  cannot update by itself — `not-compose`, e.g. a Coolify resource) and `GET /v1/platform/update`; `/v1/platform/status`
+  says `updatable` and the last `update`. A short-lived helper container (`docker:27-cli`, which has compose) gets the
+  Docker socket, the folder of the install and the data of the runner (as the labels of its compose service say them):
+  it keeps the `.env` (`.env.bak-<from>`), sets the version (`RUNNER_UPDATE_VARIABLE`, default `RUNNER_VERSION`), pulls
+  the agent image and the service, recreates it, and waits for the new version to answer on the network of the runner;
+  when it does not, the previous version goes back. The outcome (`running`, `done`, `failed` with `pull`, `unhealthy`
+  or `start`) is in `update.json` of the data. Client: `platform.update(version)`, `platform.updateState()`.
+
 ## [2.4.0] - 2026-12-03
 
 ### Added
