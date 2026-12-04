@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.6.1] - 2026-12-04
+
+### Fixed
+- A chat on Claude Code: a new block of text after one already written (the text before a tool, then the one after
+  it) starts a new paragraph, no longer glued to the end of the other.
+
 ## [2.6.0] - 2026-12-03
 
 ### Added

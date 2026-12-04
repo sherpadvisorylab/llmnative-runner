@@ -34,6 +34,25 @@ describe('Claude Code', () => {
         expect(creditOf(paying, '', NOW)).toEqual({ until: NOW + 60 * 60_000, from: 'harness' });
     });
 
+    it('in a chat: the text before a tool and the one after it as two paragraphs, never glued', () => {
+        const events: unknown[] = [];
+        const reader = chatReader('claude-code', (event) => events.push(event));
+        const block = (type: string) => ({ type: 'stream_event', event: { type: 'content_block_start', content_block: { type } } });
+        const delta = (text: string) => ({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text } } });
+        reader.push(`${lines(
+            block('text'), delta('Preparo la bozza.'),
+            block('tool_use'),
+            block('text'), delta('Ecco la bozza.'),
+            block('text'), delta('Fine.\n'),
+            block('text'), delta('Altro.'),
+            { type: 'result', result: 'ignored' },
+        )}\n`);
+        reader.end(0, '');
+        const text = events.filter((event: any) => event.type === 'text').map((event: any) => event.text).join('');
+        expect(text).toBe('Preparo la bozza.\n\nEcco la bozza.\n\nFine.\n\nAltro.');
+        expect(events.at(-1)).toEqual({ type: 'done' });
+    });
+
     it('a harness that says nothing structured: its text, as a fallback that says so', () => {
         expect(creditOf({}, 'Error: credit balance is too low', NOW)).toMatchObject({ from: 'text' });
         expect(creditOf({}, 'Error: something else', NOW)).toBeUndefined();

@@ -212,6 +212,14 @@ export function chatReader(engine: 'claude-code' | 'opencode', emit: (event: Cha
     const signals: HarnessSignals = {};
     /** The tools said as steps: their end is said too. */
     const shown = new Set<string>();
+    /** The end of the text of Claude Code said so far: where a new block of it starts. */
+    let said = '';
+    const emitText = (text: string) => {
+        if (!text) return;
+        emit({ type: 'text', text });
+        said = (said + text).slice(-2);
+        wrote = true;
+    };
     const line = (raw: string) => {
         if (engine !== 'claude-code') {
             // Its JSON events; a line that is not one (an older opencode) is its text.
@@ -251,9 +259,12 @@ export function chatReader(engine: 'claude-code' | 'opencode', emit: (event: Cha
             return;
         }
         readClaudeEvent(event, signals);
-        if (event.type === 'stream_event' && event.event?.type === 'content_block_delta' && event.event.delta?.type === 'text_delta') {
-            emit({ type: 'text', text: String(event.event.delta.text ?? '') });
-            wrote = true;
+        if (event.type === 'stream_event' && event.event?.type === 'content_block_start' && event.event.content_block?.type === 'text') {
+            // A new block of text after one already written (the text before a tool, then the one after it): a new
+            // paragraph, not glued to the end of the other.
+            if (wrote && !said.endsWith('\n\n')) emitText(said.endsWith('\n') ? '\n' : '\n\n');
+        } else if (event.type === 'stream_event' && event.event?.type === 'content_block_delta' && event.event.delta?.type === 'text_delta') {
+            emitText(String(event.event.delta.text ?? ''));
         } else if (event.type === 'stream_event' && event.event?.type === 'content_block_delta' && event.event.delta?.type === 'thinking_delta') {
             emit({ type: 'reasoning', text: String(event.event.delta.thinking ?? '') });
         } else if (event.type === 'assistant') {
