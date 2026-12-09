@@ -120,6 +120,12 @@ describe('My subscriptions', () => {
         await waitFor(() => expect(client.accounts.addKey).toHaveBeenCalledWith('opencode', 'zen-key-123456', undefined));
     });
 
+    it('without its frame (2.6.2): only the providers, no title nor intro; a person may add a key by use too', async () => {
+        render(<RunnerAccounts client={fakeClient([])} scope="user" framed={false} providers={['claude-code', 'opencode-go', 'openai']} />, { wrapper: wrap });
+        expect(await screen.findByText('OpenAI')).toBeInTheDocument();
+        expect(screen.queryByText('My subscriptions')).not.toBeInTheDocument();
+    });
+
     it('speaks Italian when asked', async () => {
         render(<RunnerAccounts client={fakeClient([])} scope="user" locale="it-IT" />, { wrapper: wrap });
         expect(await screen.findByText('I miei abbonamenti')).toBeTruthy();

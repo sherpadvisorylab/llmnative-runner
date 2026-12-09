@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.6.2] - 2026-12-09
+
+### Added
+- `RunnerAccounts` takes `framed={false}`: only the providers, without its card, title and intro, for a host that puts
+  them in a page or modal of its own (the Connections of Agentico, CR-040). A host may offer a person the keys by use
+  too (`providers`): the runner already keeps them for a person and uses them before the tenant's.
+
 ## [2.6.1] - 2026-12-04
 
 ### Fixed

@@ -25,6 +25,11 @@ export type RunnerAccountsProps = {
     renderProvider?: (provider: RunnerProvider, accounts: RunnerAccount[]) => React.ReactNode;
     /** Called when a modal of its own opens over the page (true) and closes: the host dims the one below. */
     onStack?: (open: boolean) => void;
+    /**
+     * 2.6.2: false draws only the providers (no card with its title and intro), for a host that puts them in a page or
+     * modal of its own with its title, as its other connections (e.g. the Cloud of Agentico). Default true.
+     */
+    framed?: boolean;
 };
 
 const PROVIDER_NAMES: Record<string, string> = {
@@ -38,7 +43,7 @@ const nameOf = (provider: string) => PROVIDER_NAMES[provider] ?? provider;
 const dateOf = (iso: string) => new Date(iso).toLocaleDateString(undefined, { dateStyle: 'medium' });
 const timeOf = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
 
-export function RunnerAccounts({ client, scope, locale, texts, onChange, providers, renderProvider, onStack }: RunnerAccountsProps) {
+export function RunnerAccounts({ client, scope, locale, texts, onChange, providers, renderProvider, onStack, framed = true }: RunnerAccountsProps) {
     const t = textsFor(locale, texts);
     const offered = providers ?? (scope === 'tenant' ? [...SUBSCRIPTIONS, 'opencode' as const, ...RUNNER_KEY_PROVIDERS] : SUBSCRIPTIONS);
     const [accounts, setAccounts] = useState<RunnerAccount[] | null>(null);
@@ -76,10 +81,11 @@ export function RunnerAccounts({ client, scope, locale, texts, onChange, provide
     const of = (provider: RunnerProvider) => (accounts ?? []).filter((account) => account.provider === provider);
     const describe = (provider: RunnerProvider) => (provider === 'claude-code' ? t.boxClaudeCode : provider === 'opencode-go' ? t.boxOpencodeGo : fill(t.boxByUse, { provider: nameOf(provider) }));
 
-    return (
-        <Card title={scope === 'user' ? t.accountsTitleUser : t.accountsTitleTenant} loading={accounts === null} loaderMinHeight={120}>
+    const body = (
+        <>
             <div className="flex flex-col gap-4">
-                <p className="text-sm text-muted-foreground">{scope === 'user' ? t.accountsIntroUser : t.accountsIntroTenant}</p>
+                {framed && <p className="text-sm text-muted-foreground">{scope === 'user' ? t.accountsIntroUser : t.accountsIntroTenant}</p>}
+                {!framed && accounts === null && <p className="text-sm text-muted-foreground">…</p>}
                 {error && <Alert variant="danger">{fill(t.error, { error })}</Alert>}
                 {accounts && (
                     <ConnectionBoard
@@ -118,6 +124,12 @@ export function RunnerAccounts({ client, scope, locale, texts, onChange, provide
                     />
                 </Modal>
             )}
+        </>
+    );
+    if (!framed) return body;
+    return (
+        <Card title={scope === 'user' ? t.accountsTitleUser : t.accountsTitleTenant} loading={accounts === null} loaderMinHeight={120}>
+            {body}
         </Card>
     );
 }
