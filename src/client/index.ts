@@ -9,7 +9,7 @@
 export const RUNNER_KEY_PROVIDERS = ['anthropic', 'openai', 'gemini', 'mistral', 'deepseek', 'openrouter'] as const;
 export type RunnerKeyProvider = (typeof RUNNER_KEY_PROVIDERS)[number];
 export type RunnerProvider = 'claude-code' | 'opencode-go' | 'opencode' | RunnerKeyProvider;
-export type RunnerPermission = 'complete' | 'chat' | 'chat:tools' | 'accounts' | 'accounts:tenant' | 'act-as-user' | 'keys' | 'modules';
+export type RunnerPermission = 'complete' | 'chat' | 'chat:tools' | 'accounts' | 'accounts:tenant' | 'act-as-user' | 'keys' | 'modules' | 'packages:tenant' | 'run';
 
 export type RunnerAccount = {
     provider: RunnerProvider;
@@ -78,7 +78,37 @@ export type RunnerStatus = {
 export type RunnerPairingRequest = { request: string; code: string; approveUrl: string; expiresAt: string; interval: number };
 export type RunnerPairingPoll = { status: 'pending' | 'denied' | 'expired' } | { status: 'approved'; key: string; record: RunnerKey; version: string };
 export type RunnerPairingRequestView = { code: string; name: string; app?: string; project?: string; from?: string; createdAt: string; expiresAt: string };
-export type RunnerHealth = { ok: boolean; version: string; chats: number; answering: number; completions: number; maxChats: number };
+export type RunnerHealth = { ok: boolean; version: string; chats: number; answering: number; completions: number; maxChats: number; tools?: number };
+
+// ── Packages (2.7) ─────────────────────────────────────────────────────────────────────────────────────────
+export type RunnerPackageKind = 'agent' | 'tool';
+export type RunnerPackageConfigField = { name: string; label?: string; secret: boolean; required: boolean };
+export type RunnerToolManifest = {
+    kind: 'tool'; name: string; version: string; description: string; runtime: 'node24' | 'python3'; command: string[];
+    inputSchema: Record<string, unknown>; outputSchema: Record<string, unknown>; effect: 'read' | 'write'; network: string[];
+    config: RunnerPackageConfigField[]; timeoutSeconds: number;
+};
+export type RunnerAgentManifest = {
+    kind: 'agent'; name: string; version: string; label: string; description: string; execution: 'model';
+    defaults: { provider?: string; model?: string; effort?: string; threshold?: number };
+    commands: Array<{ name: string; summary: string; instruction: string; inputSchema: Record<string, unknown>; outputSchema: Record<string, unknown> }>;
+    tools: string[];
+};
+/** A package of the catalog: `name` is `<owner>/<name>`. */
+export type RunnerPackage = {
+    kind: RunnerPackageKind; name: string; owner: string; version: string; digest: string; size: number; registeredAt: string;
+    status: 'ready' | 'broken'; problem?: string; manifest: RunnerToolManifest | RunnerAgentManifest;
+};
+export type RunnerActivePackages = { agents: string[]; tools: string[] };
+export type RunnerToolConfigView = { fields: Array<RunnerPackageConfigField & { given: boolean }>; missing: string[] };
+export type RunnerRunRequest = {
+    kind: RunnerPackageKind; name: string; command?: string; input: Record<string, unknown>; context?: RunnerLaunchContext;
+    options?: { provider?: string; model?: string; effort?: string; threshold?: number };
+};
+export type RunnerRun = {
+    runId: string; status: 'ok' | 'below-threshold' | 'no-credit' | 'error'; output?: unknown; error?: string; problems?: string[];
+    usage?: RunnerUsage; paidBy?: RunnerPaidBy; model?: string; until?: string;
+};
 
 /** The default of a provider for a tenant (2.4). */
 export type RunnerProviderDefault = { model?: string; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' };
@@ -112,13 +142,17 @@ export class RunnerError extends Error {
     readonly until?: string;
     readonly detail?: string;
 
-    constructor(status: number, code: string, extra: { until?: string; detail?: string } = {}) {
+    /** 2.7: what is wrong with a package, an input or a configuration. */
+    readonly problems?: string[];
+
+    constructor(status: number, code: string, extra: { until?: string; detail?: string; problems?: string[] } = {}) {
         super(code);
         this.name = 'RunnerError';
         this.status = status;
         this.code = code;
         if (extra.until) this.until = extra.until;
         if (extra.detail) this.detail = extra.detail;
+        if (extra.problems) this.problems = extra.problems;
     }
 }
 
@@ -186,6 +220,7 @@ export class RunnerClient {
             throw new RunnerError(response.status, typeof data.error === 'string' ? data.error : `http-${response.status}`, {
                 ...(typeof data.until === 'string' ? { until: data.until } : {}),
                 ...(typeof data.detail === 'string' ? { detail: data.detail } : {}),
+                ...(Array.isArray(data.problems) ? { problems: data.problems.map(String) } : {}),
             });
         }
         return data as T;
@@ -308,6 +343,59 @@ export class RunnerClient {
         order: async (provider: RunnerProvider, ids: string[]): Promise<RunnerAccount[]> =>
             (await this.request<{ accounts: RunnerAccount[] }>('PUT', '/v1/accounts/order', { provider, ids })).accounts,
     };
+
+    // ── Packages (2.7) ──────────────────────────────────────────────────────────────────────────────────────
+    /** The catalog: the packages of every app on the runner. */
+    async packages(): Promise<RunnerPackage[]> {
+        return (await this.request<{ packages: RunnerPackage[] }>('GET', '/v1/packages')).packages;
+    }
+
+    /** Registers or replaces a package of the app of the platform key: a tar in gzip, with the canonical digest of its files. */
+    async registerPackage(kind: RunnerPackageKind, name: string, archive: Uint8Array, digest?: string): Promise<{ result: 'created' | 'replaced' | 'unchanged'; package: RunnerPackage }> {
+        const response = await (this.options.fetch ?? fetch)(`${this.options.url}/v1/packages/${kind}/${encodeURIComponent(name)}`, {
+            method: 'PUT',
+            headers: { ...(await this.headers(false)), 'content-type': 'application/gzip', ...(digest ? { 'x-package-digest': digest } : {}) },
+            body: archive as BodyInit,
+        });
+        const data = await response.json().catch(() => ({})) as Record<string, unknown>;
+        if (!response.ok) throw new RunnerError(response.status, typeof data.error === 'string' ? data.error : `http-${response.status}`, Array.isArray(data.problems) ? { problems: data.problems.map(String) } : {});
+        return data as { result: 'created' | 'replaced' | 'unchanged'; package: RunnerPackage };
+    }
+
+    async removePackage(kind: RunnerPackageKind, name: string): Promise<boolean> {
+        return (await this.request<{ removed: boolean }>('DELETE', `/v1/packages/${kind}/${encodeURIComponent(name)}`)).removed;
+    }
+
+    /** Takes away every package of the app (when it disconnects the runner). */
+    async removeAllPackages(): Promise<Array<{ kind: RunnerPackageKind; name: string }>> {
+        return (await this.request<{ removed: Array<{ kind: RunnerPackageKind; name: string }> }>('DELETE', '/v1/packages')).removed;
+    }
+
+    /** The packages switched on for the tenant (needs `packages:tenant`). */
+    tenantPackages(): Promise<RunnerActivePackages> {
+        return this.request('GET', '/v1/tenant/packages');
+    }
+
+    setTenantPackages(active: RunnerActivePackages): Promise<RunnerActivePackages> {
+        return this.request('PUT', '/v1/tenant/packages', active);
+    }
+
+    /** Which values of a tool the tenant gave; never the values. */
+    toolConfig(name: string): Promise<RunnerToolConfigView> {
+        const [owner, tool] = name.split('/');
+        return this.request('GET', `/v1/tenant/packages/tool/${encodeURIComponent(owner)}/${encodeURIComponent(tool)}/config`);
+    }
+
+    /** Sets the values given; null takes one away. */
+    setToolConfig(name: string, values: Record<string, string | null>): Promise<RunnerToolConfigView> {
+        const [owner, tool] = name.split('/');
+        return this.request('PUT', `/v1/tenant/packages/tool/${encodeURIComponent(owner)}/${encodeURIComponent(tool)}/config`, values);
+    }
+
+    /** Runs a package switched on for the tenant, synchronously (needs `run`). */
+    run(request: RunnerRunRequest): Promise<RunnerRun> {
+        return this.request('POST', '/v1/run', request);
+    }
 
     models(): Promise<RunnerModels> {
         return this.request('GET', '/v1/models');

@@ -11,6 +11,8 @@ import type { RunnerConfig } from './config.ts';
 import { Credit } from './credit.ts';
 import type { RunnerModule } from './modules.ts';
 import { Registry } from './registry.ts';
+import { PackageStore, TenantPackages } from './packages.ts';
+import { PackageRunner, type ToolHost } from './run.ts';
 
 // Everything the runner holds while it runs: its tenants and keys (registry), the accounts of every scope, and for
 // each tenant its chats, answers and credit. One object, created by main.ts (or by a test with fakes).
@@ -29,6 +31,8 @@ export type RuntimeDeps = {
     toolsBase?: string;
     /** 2.5: the update of the runner by itself; none: updates by hand only. */
     updater?: Updater;
+    /** 2.7: the containers of the tools of the packages; none: tools do not run (agents "model" do). */
+    tools?: ToolHost;
     now?: () => number;
 };
 
@@ -49,6 +53,10 @@ export class Runtime {
     readonly accounts: AccountsRegistry;
     /** 2.4: the model and the effort of each provider a tenant starts with. */
     readonly defaults: DefaultsRegistry;
+    /** 2.7: the packages of the apps, what each tenant switched on, and their runs. */
+    readonly packages: PackageStore;
+    readonly tenantPackages: TenantPackages;
+    readonly runs: PackageRunner;
     readonly deps: RuntimeDeps;
     private readonly tenants = new Map<string, TenantRuntime>();
     private readonly adminToken: string;
@@ -63,6 +71,17 @@ export class Runtime {
         this.adminToken = adminTokenOf(join(dir, 'admin-token'));
         this.accounts = new AccountsRegistry(dir, deps.claude ?? ((file) => ClaudeAccounts.docker(file, deps.config.agentImage)));
         this.defaults = new DefaultsRegistry(dir);
+        this.packages = new PackageStore(dir, deps.now);
+        this.tenantPackages = new TenantPackages(dir);
+        this.runs = new PackageRunner({
+            store: this.packages,
+            tenants: this.tenantPackages,
+            tools: deps.tools ?? { run: async () => ({ code: 125, stdout: '', timedOut: false }) },
+            images: deps.config.toolImages,
+            maxToolsPerTenant: deps.config.maxToolsPerTenant,
+            log: deps.log,
+            ...(deps.now ? { now: deps.now } : {}),
+        });
     }
 
     get config() {
@@ -132,6 +151,7 @@ export class Runtime {
             chats: all.reduce((sum, tenant) => sum + tenant.chats.load.open, 0),
             answering: all.reduce((sum, tenant) => sum + tenant.chats.load.busy, 0),
             completions: all.reduce((sum, tenant) => sum + tenant.completions.load, 0),
+            tools: this.runs.load,
             maxChats: this.deps.config.maxChats,
         };
     }

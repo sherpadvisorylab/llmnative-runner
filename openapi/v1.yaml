@@ -52,7 +52,7 @@ components:
         app: { type: string, description: 'Platform keys (2.0): the app it is for; it sees the tenants it made or was granted' }
         project: { type: string, description: 'Platform keys before 2.0: the project whose tenants it owns (<project>, <project>-…); with neither, every tenant' }
         name: { type: string }
-        permissions: { type: array, items: { type: string, enum: [complete, chat, 'chat:tools', accounts, 'accounts:tenant', act-as-user, keys, modules] } }
+        permissions: { type: array, items: { type: string, enum: [complete, chat, 'chat:tools', accounts, 'accounts:tenant', act-as-user, keys, modules, 'packages:tenant', run] } }
         createdAt: { type: string, format: date-time }
         expiresAt: { type: [string, 'null'], format: date-time }
     ChatEvent:
@@ -229,6 +229,57 @@ paths:
       responses:
         '200': { description: 'Request also takes context (2.3, a few short fields → RUNNER_CONTEXT and the log) and system (2.3, the system prompt). Answer: { text, usage?, outcome } — outcome (2.2): { status: ok|no-credit|failed|stopped, usage?, paidBy { provider, account, kind: subscription|key }, model, until? }' }
         '409': { description: 'no-provider | no-credit (with until)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: busy }
+  /v1/packages:
+    get:
+      summary: (any key, 2.7) The catalog — the packages of every app
+      responses: { '200': { description: '{ packages: [{ kind: agent|tool, name: <owner>/<name>, owner, version, digest, size, registeredAt, status: ready|broken, problem?, manifest }] }' } }
+    delete:
+      summary: (platform of an app, 2.7) Takes away every package of the app (it disconnects the runner)
+      responses: { '200': { description: '{ removed: [{ kind, name }] }' }, '403': { description: 'forbidden | no-app' } }
+  /v1/packages/{kind}/{name}:
+    parameters: [{ name: kind, in: path, required: true, schema: { enum: [agent, tool] } }, { name: name, in: path, required: true, schema: { type: string, pattern: '^[a-z][a-z0-9_-]{0,62}$' } }]
+    put:
+      summary: (platform of an app, 2.7) Registers or replaces a package of the app; the owner is the app of the key
+      parameters: [{ name: x-package-digest, in: header, schema: { type: string }, description: 'sha256:<hex> of the sorted lines "<path>\0<sha256 of the file>\n"; checked when given' }]
+      requestBody: { content: { application/gzip: { schema: { type: string, format: binary, description: 'A tar in gzip, 20 MB at most (100 MB unpacked, 2000 files), agentico.json at its root; plain files and folders only' } } } }
+      responses:
+        '200': { description: '{ result: replaced|unchanged, package }' }
+        '201': { description: '{ result: created, package }' }
+        '403': { description: 'forbidden | no-app' }
+        '413': { description: too large }
+        '422': { description: '{ error: invalid archive|invalid manifest|digest mismatch, problems: [string] }' }
+    delete:
+      summary: (platform of an app, 2.7) Takes away a package of the app
+      responses: { '200': { description: '{ removed }' }, '403': { description: 'not-owner: the package is of another app' }, '404': { description: not found } }
+  /v1/tenant/packages:
+    get:
+      summary: (tenant, packages:tenant, 2.7) The packages switched on for the tenant
+      responses: { '200': { description: '{ agents: [<owner>/<name>], tools: [<owner>/<name>] }' } }
+    put:
+      summary: (tenant, packages:tenant, 2.7) Replaces the list (a copy of what Agentico keeps per organization)
+      requestBody: { content: { application/json: { schema: { type: object, properties: { agents: { type: array, items: { type: string } }, tools: { type: array, items: { type: string } } } } } } }
+      responses: { '200': { description: '{ agents, tools }' }, '400': { description: invalid } }
+  /v1/tenant/packages/tool/{owner}/{name}/config:
+    parameters: [{ name: owner, in: path, required: true, schema: { type: string } }, { name: name, in: path, required: true, schema: { type: string } }]
+    get:
+      summary: (tenant, packages:tenant, 2.7) Which values of a tool the tenant gave — never the values
+      responses: { '200': { description: '{ fields: [{ name, label?, secret, required, given }], missing: [name] }' } }
+    put:
+      summary: (tenant, packages:tenant, 2.7) Sets the values given (strings), takes away those given as null
+      requestBody: { content: { application/json: { schema: { type: object, additionalProperties: { type: [string, 'null'] } } } } }
+      responses: { '200': { description: '{ fields, missing }' }, '400': { description: 'invalid | unknown field' }, '404': { description: no-package } }
+  /v1/run:
+    post:
+      summary: (tenant, run, 2.7) Runs a package switched on for the tenant, synchronously
+      parameters: [{ $ref: '#/components/parameters/tenant' }, { $ref: '#/components/parameters/user' }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { kind: { enum: [agent, tool] }, name: { type: string, description: '<owner>/<name>' }, command: { type: string, description: 'Of an agent; optional when it has one' }, input: { type: object }, context: { type: object }, options: { type: object, properties: { provider: { type: string }, model: { type: string }, effort: { type: string }, threshold: { type: number } } } }, required: [kind, name, input] } } } }
+      responses:
+        '200': { description: '{ runId, status: ok|below-threshold|no-credit|error, output?, error?: timeout|exit|invalid-output|failed, problems?, usage?, paidBy?, model?, until? }. A tool runs in a container of its own (no network unless it declares one, its configuration in RUNNER_TOOL_CONFIG, the input on stdin, JSON on stdout); an agent "model" is one answer of the model of the tenant.' }
+        '400': { description: 'invalid | no-command' }
+        '404': { description: no-package }
+        '409': { description: 'not-active | broken | needs-config (problems: the fields missing) | no-provider | no-model' }
+        '422': { description: 'invalid-input (problems)' }
         '429': { description: busy }
   /v1/chats:
     post:

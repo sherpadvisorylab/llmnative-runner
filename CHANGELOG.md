@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.7.0] - 2026-12-11
+
+### Added
+- Packages (runner #4, phase R1 of the runner by packages): the runner is born empty and receives sub agents and
+  tools from the apps that own them, one version each, on its volume (`/data/packages`).
+  - `PUT /v1/packages/<agent|tool>/<name>` with a platform key of an app: a tar in gzip (20 MB at most) with
+    `agentico.json`, checked (manifest, paths, the canonical digest in `X-Package-Digest`) and put in place at once;
+    the same files again change nothing. `DELETE` of one, `DELETE /v1/packages` of every package of the app (it
+    disconnects); another app's package is never touched (`403`). `GET /v1/packages`: the catalog, for every key.
+  - Per tenant (permission `packages:tenant`): `GET|PUT /v1/tenant/packages`, the packages switched on;
+    `GET|PUT /v1/tenant/packages/tool/<owner>/<name>/config`, the values a tool asks for (0600, never answered back).
+  - `POST /v1/run` (permission `run`): a package switched on, synchronously, input and output checked against the
+    schemas of its manifest. A tool runs in a container of its own (`node:24-slim` or `python:3.13-slim`, user nobody,
+    no capabilities, no network unless it declares hosts, memory, cores and time limited); an agent `model` is one
+    answer of the model of the tenant, `below-threshold` under its threshold. The log never has input, output or
+    configuration.
+  - Client: `packages`, `registerPackage`, `removePackage`, `removeAllPackages`, `tenantPackages`,
+    `setTenantPackages`, `toolConfig`, `setToolConfig`, `run`; `RunnerError.problems`.
+- `/health` says the tools running (`tools`).
+
 ## [2.6.2] - 2026-12-09
 
 ### Added

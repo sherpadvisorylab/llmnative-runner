@@ -11,6 +11,8 @@ import { CLAUDE_CODE, accountKey } from './providers.ts';
 import { PERMISSIONS, PROJECT_ID, RegistryError, type KeyRecord, type Permission } from './registry.ts';
 import { migrateTenants } from './migrate.ts';
 import { sendWebResponse, toWebRequest } from './modules.ts';
+import { PACKAGE_KINDS, PACKAGE_MAX_BYTES, PackageError, type PackageKind, type ToolManifest } from './packages.ts';
+import { runRequestOf } from './run.ts';
 import type { Runtime } from './runtime.ts';
 
 // The HTTP side of the runner: API v1 (JSON, `Authorization: Bearer <key>`) and the console.
@@ -33,6 +35,12 @@ import type { Runtime } from './runtime.ts';
 //   GET  /v1/info                                        (any key) what the runner offers
 //   /v1/accounts…                                        (tenant) accounts of the person, or of the tenant
 //   GET  /v1/models                                      (tenant) what can run now for the person
+//   GET  /v1/packages                                    (any key) 2.7: the packages of every app, with their manifest
+//   PUT|DELETE /v1/packages/<agent|tool>/<name>          (platform of an app) register (a tar in gzip), replace, take away
+//   DELETE /v1/packages                                  (platform of an app) every package of the app (it disconnects)
+//   GET|PUT /v1/tenant/packages                          (tenant, packages:tenant) the packages switched on for the tenant
+//   GET|PUT /v1/tenant/packages/tool/<owner>/<name>/config  (tenant, packages:tenant) the configuration of a tool
+//   POST /v1/run                                         (tenant, run) runs a package switched on, synchronously
 //   POST /v1/complete                                    (tenant, complete) one answer
 //   /v1/chats…                                           (tenant, chat) chats with a harness, NDJSON replies
 //   POST /v1/internal/<tenant>/chats/<id>/tool           (token of the chat) a call of a tool, from its container
@@ -69,6 +77,10 @@ class HttpError extends Error {
 }
 
 function readBody(request: IncomingMessage, max = MAX_BODY): Promise<string> {
+    return readBytes(request, max).then((bytes) => bytes.toString('utf8'));
+}
+
+function readBytes(request: IncomingMessage, max: number): Promise<Buffer> {
     return new Promise((resolve, reject) => {
         let size = 0;
         const chunks: Buffer[] = [];
@@ -79,7 +91,7 @@ function readBody(request: IncomingMessage, max = MAX_BODY): Promise<string> {
                 request.destroy();
             } else chunks.push(chunk);
         });
-        request.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        request.on('end', () => resolve(Buffer.concat(chunks)));
         request.on('error', reject);
     });
 }
@@ -385,6 +397,64 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
         throw new HttpError(404, 'not found');
     }
 
+    // 2.7: the packages. The owner of one is the app of the platform key that registers it; only it replaces or
+    // removes it. Every key reads the catalog: an app sees the packages of the others, and its organizations switch on
+    // those they want.
+    async function packages(request: IncomingMessage, response: ServerResponse, caller: Caller, parts: string[]) {
+        const [kind, name, more] = parts;
+        if (!kind && request.method === 'GET') return send(response, 200, { packages: runtime.packages.list() });
+        if (caller.kind !== 'platform') throw new HttpError(403, 'forbidden');
+        const owner = caller.key.app;
+        if (!owner) throw new HttpError(403, 'no-app');
+        if (!kind && request.method === 'DELETE') {
+            const removed = runtime.packages.removeAll(owner);
+            log('packages removed', { owner, count: removed.length, by: keyName(caller) });
+            return send(response, 200, { removed: removed.map((record) => ({ kind: record.kind, name: record.name })) });
+        }
+        if (!kind || !name || more || !(PACKAGE_KINDS as readonly string[]).includes(kind)) throw new HttpError(404, 'not found');
+        const others = runtime.packages.list().find((item) => item.kind === kind && item.name.endsWith(`/${name}`) && item.owner !== owner);
+        if (request.method === 'PUT') {
+            const archive = await readBytes(request, PACKAGE_MAX_BYTES);
+            const done = runtime.packages.register(owner, kind as PackageKind, name, archive, header(request, 'x-package-digest'));
+            if (done.result !== 'unchanged') log('package registered', { owner, kind, package: done.record.name, version: done.record.version, result: done.result, by: keyName(caller) });
+            return send(response, done.result === 'created' ? 201 : 200, { result: done.result, package: runtime.packages.view(kind as PackageKind, done.record.name) });
+        }
+        if (request.method === 'DELETE') {
+            const removed = runtime.packages.remove(owner, kind as PackageKind, name);
+            if (!removed && others) throw new HttpError(403, 'not-owner');
+            if (removed) log('package removed', { owner, kind, package: `${owner}/${name}`, by: keyName(caller) });
+            return send(response, removed ? 200 : 404, removed ? { removed } : { error: 'not found' });
+        }
+        throw new HttpError(404, 'not found');
+    }
+
+    // 2.7: what a tenant switched on (a copy of what Agentico keeps per organization), and the configuration of its tools.
+    async function tenantPackages(request: IncomingMessage, response: ServerResponse, caller: Caller, parts: string[]) {
+        const scope = scopeOf(request, caller);
+        need(caller, 'packages:tenant');
+        if (!parts.length) {
+            if (request.method === 'GET') return send(response, 200, runtime.tenantPackages.active(scope.tenant));
+            if (request.method === 'PUT') {
+                const active = runtime.tenantPackages.setActive(scope.tenant, await json(request));
+                log('packages switched on', { tenant: scope.tenant, agents: active.agents.length, tools: active.tools.length, by: keyName(caller) });
+                return send(response, 200, active);
+            }
+        }
+        const [kind, owner, name, what] = parts;
+        if (kind === 'tool' && owner && name && what === 'config' && parts.length === 4) {
+            const fullName = `${owner}/${name}`;
+            const view = runtime.packages.view('tool', fullName);
+            if (!view) throw new HttpError(404, 'no-package');
+            const fields = (view.manifest as ToolManifest).config ?? [];
+            if (request.method === 'PUT') {
+                runtime.tenantPackages.setConfig(scope.tenant, fullName, fields, await json(request));
+                log('tool configured', { tenant: scope.tenant, package: fullName, by: keyName(caller) });
+            } else if (request.method !== 'GET') throw new HttpError(404, 'not found');
+            return send(response, 200, runtime.tenantPackages.configView(scope.tenant, fullName, fields));
+        }
+        throw new HttpError(404, 'not found');
+    }
+
     function consoleFile(response: ServerResponse, path: string) {
         const root = runtime.config.consoleDir;
         if (!root || !existsSync(root)) return send(response, 404, { error: 'not found' });
@@ -532,7 +602,7 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 return send(response, 200, {
                     version: runtime.config.version,
                     harnesses: ['claude-code', 'opencode'],
-                    capabilities: { complete: true, chats: true, tools: !!runtime.deps.toolsBase, files: true },
+                    capabilities: { complete: true, chats: true, tools: !!runtime.deps.toolsBase, files: true, packages: true },
                     modules: runtime.modules.map((module) => module.name),
                     permissions: caller.kind === 'project' ? caller.key.permissions : [...PERMISSIONS],
                     ...(caller.kind === 'project' ? { tenant: caller.key.tenant } : {}),
@@ -577,9 +647,26 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 return send(response, 200, await runtime.tenant(scope.tenant)!.completions.complete(completion, { key: keyName(caller), ...(scope.user ? { user: scope.user } : {}), label: labelOf(request) }));
             }
             if (area === 'chats') return await chats(request, response, caller, rest);
+            if (area === 'packages') return await packages(request, response, caller, rest);
+            if (area === 'tenant' && rest[0] === 'packages') return await tenantPackages(request, response, caller, rest.slice(1));
+            if (area === 'run' && !rest.length && request.method === 'POST') {
+                const scope = scopeOf(request, caller);
+                need(caller, 'run');
+                const body = await json(request, MAX_COMPLETION);
+                const asked = runRequestOf(body);
+                const context = contextOf(body.context);
+                if (!asked || context === null) throw new HttpError(400, 'invalid');
+                const tenant = runtime.tenant(scope.tenant)!;
+                const keys = runtime.accounts.keysFor(scope);
+                return send(response, 200, await runtime.runs.run({ ...asked, ...(context ? { context } : {}) }, {
+                    tenant: scope.tenant, completions: tenant.completions, keys, exhausted: tenant.credit.exhausted, defaults: runtime.defaults.of(scope.tenant),
+                    who: { key: keyName(caller), ...(scope.user ? { user: scope.user } : {}), label: labelOf(request) },
+                }));
+            }
             throw new HttpError(404, 'not found');
         } catch (error) {
             if (error instanceof HttpError) return send(response, error.status, { error: error.message, ...error.extra });
+            if (error instanceof PackageError) return send(response, error.status, { error: error.message, ...(error.problems ? { problems: error.problems } : {}) });
             if (error instanceof RegistryError || error instanceof ChatError) return send(response, error.status, { error: error.message });
             if (error instanceof CompletionError) return send(response, error.status, { error: error.message, ...(error.until ? { until: error.until } : {}) });
             log('request failed', { error: (error as Error).message });

@@ -26,6 +26,12 @@ export interface RunnerConfig {
     network?: string;
     /** Where the console is (the built web app); none: no console. */
     consoleDir?: string;
+    /** 2.7: the images the tools of the packages run in, per runtime. */
+    toolImages: { node24: string; python3: string };
+    /** 2.7: tools running at once per tenant, and memory and cores of each container of a tool. */
+    maxToolsPerTenant: number;
+    toolMemory: string;
+    toolCpus: number;
 }
 
 export class ConfigError extends Error {}
@@ -55,5 +61,9 @@ export function readConfig(env: Vars = process.env): RunnerConfig {
         ...(Number(env.AGENT_CPUS) > 0 ? { agentCpus: Number(env.AGENT_CPUS) } : {}),
         ...(env.AGENT_NETWORK ? { network: env.AGENT_NETWORK } : {}),
         ...(env.CONSOLE_DIR !== '' ? { consoleDir: env.CONSOLE_DIR || '/app/console' } : {}),
+        toolImages: { node24: env.TOOL_IMAGE_NODE || 'node:24-slim', python3: env.TOOL_IMAGE_PYTHON || 'python:3.13-slim' },
+        maxToolsPerTenant: positive(env, 'MAX_TOOLS_PER_TENANT', 2),
+        toolMemory: env.TOOL_MEMORY || '512m',
+        toolCpus: Number(env.TOOL_CPUS) > 0 ? Number(env.TOOL_CPUS) : 1,
     };
 }

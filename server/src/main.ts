@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { hostname } from 'node:os';
 import { createRunnerServer } from './api.ts';
 import { CHAT_LABEL, dockerChatHost } from './chats.ts';
+import { dockerToolHost } from './run.ts';
 import { ConfigError, readConfig, type RunnerConfig } from './config.ts';
 import { loadModules, startModules } from './modules.ts';
 import { Runtime } from './runtime.ts';
@@ -63,6 +64,8 @@ async function main() {
         config,
         host: dockerChatHost('docker', network, { memory: config.agentMemory, cpus: config.agentCpus }),
         log,
+        // 2.7: the tools of the packages, each in a container of its own.
+        tools: dockerToolHost('docker', { memory: config.toolMemory, cpus: config.toolCpus }),
         // The containers reach this one by its name on the same network; outside Docker, chats run without tools.
         ...(network ? { toolsBase: `http://${hostname()}:${config.port}` } : {}),
         // 2.5: the update by itself, through a helper container (update.ts).

@@ -50,7 +50,7 @@ checks that the code is the same and approves; the platform gets its platform ke
 |---|---|---|
 | admin token | the machine (`/data/admin-token`) | the console; pairing codes |
 | platform key `rk_platform_…` | the backend of an app, from a pairing code or an approved request | the tenants it made or was granted, and their keys; acts for them with `X-Runner-Tenant` |
-| project key `rk_…` | the backend of a tenant | `complete`, `chat`, `chat:tools`, `accounts`, `accounts:tenant`, `act-as-user`, `keys` |
+| project key `rk_…` | the backend of a tenant | `complete`, `chat`, `chat:tools`, `accounts`, `accounts:tenant`, `act-as-user`, `keys`, `modules`, `packages:tenant`, `run` |
 
 A tenant is an organization (2.0): the apps of a suite that work for the same organization share its tenant and its
 accounts. A platform key is paired for an app (`client.pair(code, name, { app })`) and sees the organizations it makes;
@@ -62,6 +62,21 @@ accounts of the same organization merged; `--apply` does it, `crm=consuletica` n
 organizations.
 
 Keys are kept as hashes. A host never puts a key in the browser of its people: its backend verifies the person and forwards with `X-Runner-User` (`forwardToRunner`).
+
+## Packages (2.7)
+
+The runner is born empty: what it can do in the background it receives as **packages**, sub agents and tools, kept
+on its volume (`/data/packages`), one version each. An app registers its own with its platform key when it connects
+the runner and at each deploy (`client.registerPackage(kind, name, archive, digest)`, a tar in gzip with
+`agentico.json` at its root); it owns them, and disconnecting takes them away (`removeAllPackages`). Every app sees
+every package (`client.packages()`); each organization switches on those it wants (`setTenantPackages`, a copy of
+what Agentico keeps) and gives the configuration a tool asks for (`setToolConfig`). Agents and tools know nothing of
+the data of an app: they get it in their input, and their output is what the app applies.
+
+`client.run({ kind, name: '<owner>/<name>', input })` runs one synchronously: a tool in a container of its own
+(Node or Python, no network unless it declares it, its limits), an agent `model` as one answer of the model of the
+organization. Agents `harness`, workflows, runs in the background and approvals come with the next phases
+(runner #4). Settings: `TOOL_IMAGE_NODE`, `TOOL_IMAGE_PYTHON`, `TOOL_MEMORY`, `TOOL_CPUS`, `MAX_TOOLS_PER_TENANT`.
 
 ## The package `@llmnative/runner`
 
