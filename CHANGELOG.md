@@ -4,6 +4,34 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.8.0] - 2026-12-11
+
+### Added
+- Agents with tools and runs in the background (runner #5, phase R2 of the runner by packages).
+  - Agent `execution: "harness"`: it works in a chat container of Claude Code or opencode (the account of the
+    organization) with the tools it declares (20 at most), given as MCP tools; each call runs the tool in its own
+    container, as in 2.7. Its skills go where the harness reads them; it may write files in its work area, never run a
+    shell. Its final answer is checked against the output schema of the command. `409 no-harness` without a
+    subscription, `409 tool-not-active` when one of its tools is off.
+  - `POST /v1/run?wait=<seconds>` or `?async=true`: the run in the background, queued per organization
+    (`MAX_QUEUED_PER_TENANT`, `429 queue-full`), kept on the volume (`RUN_RETENTION_DAYS`). `GET /v1/runs`,
+    `GET /v1/runs/<id>`, `GET /v1/runs/<id>/events` (server-sent events), `POST /v1/runs/<id>/cancel`.
+  - Writes held for a person: in the background a tool `effect: "write"` does not run; the run ends
+    `needs-approval` with its `writes`. `POST /v1/runs/<id>/approve` runs them (inputs may be corrected) and the
+    agent gives its final answer; `reject` skips them with a reason. `options.interactive`: each write is asked as
+    an event `approval-required` while the run goes on.
+  - `options.session`: the work area of an agent kept between its runs (`WORKSPACE_TTL_HOURS`,
+    `DELETE /v1/sessions/<id>`).
+  - A restart ends the runs under way as `error: interrupted`; those waiting for a person stay and can be approved.
+  - Client: `run(request, { wait?, async? })`, `runs`, `getRun`, `runEvents`, `approveRun`, `rejectRun`,
+    `cancelRun`, `deleteSession`; `RunnerRun` has `needs-approval`, `cancelled` and `writes`.
+- `/v1/info` capabilities: `runs`, `harnessAgents`.
+
+### Changed
+- An agent `model` with tools is refused (`execution "harness" for an agent with tools`).
+- `POST /v1/run` without `wait` or `async` stays synchronous, as in 2.7 (issue #5 asked for 202 by default: kept
+  so for the clients of 2.7); `options.interactive` or `holdWrites` there answer `400`.
+
 ## [2.7.0] - 2026-12-11
 
 ### Added

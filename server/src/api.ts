@@ -12,7 +12,8 @@ import { PERMISSIONS, PROJECT_ID, RegistryError, type KeyRecord, type Permission
 import { migrateTenants } from './migrate.ts';
 import { sendWebResponse, toWebRequest } from './modules.ts';
 import { PACKAGE_KINDS, PACKAGE_MAX_BYTES, PackageError, type PackageKind, type ToolManifest } from './packages.ts';
-import { runRequestOf } from './run.ts';
+import { runRequestOf, type RunScope } from './run.ts';
+import { RunError, RunService, type RunEvent } from './runs.ts';
 import type { Runtime } from './runtime.ts';
 
 // The HTTP side of the runner: API v1 (JSON, `Authorization: Bearer <key>`) and the console.
@@ -40,7 +41,12 @@ import type { Runtime } from './runtime.ts';
 //   DELETE /v1/packages                                  (platform of an app) every package of the app (it disconnects)
 //   GET|PUT /v1/tenant/packages                          (tenant, packages:tenant) the packages switched on for the tenant
 //   GET|PUT /v1/tenant/packages/tool/<owner>/<name>/config  (tenant, packages:tenant) the configuration of a tool
-//   POST /v1/run                                         (tenant, run) runs a package switched on, synchronously
+//   POST /v1/run                                         (tenant, run) runs a package switched on, synchronously; 2.8: with
+//                                                        `?wait=<s>` or `?async=true` in the background → 202 { runId, status }
+//   GET  /v1/runs, GET /v1/runs/<id>                     (tenant, run) 2.8: the runs of the tenant, one run
+//   GET  /v1/runs/<id>/events                            (tenant, run) 2.8: its events (SSE), from `?after=<seq>`
+//   POST /v1/runs/<id>/cancel|approve|reject             (tenant, run) 2.8: cancel it; the writes held for a person
+//   DELETE /v1/sessions/<id>                             (tenant, run) 2.8: the work area of a session
 //   POST /v1/complete                                    (tenant, complete) one answer
 //   /v1/chats…                                           (tenant, chat) chats with a harness, NDJSON replies
 //   POST /v1/internal/<tenant>/chats/<id>/tool           (token of the chat) a call of a tool, from its container
@@ -397,6 +403,80 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
         throw new HttpError(404, 'not found');
     }
 
+    /** 2.8: what a run of a package works with: the answers, chats, keys, defaults and credit of its tenant, and who asked. */
+    function runScopeOf(scope: Scope, caller: Caller, request: IncomingMessage): RunScope {
+        const tenant = runtime.tenant(scope.tenant)!;
+        return {
+            tenant: scope.tenant, completions: tenant.completions, chats: tenant.chats, keys: runtime.accounts.keysFor(scope), exhausted: tenant.credit.exhausted, defaults: runtime.defaults.of(scope.tenant),
+            who: { key: keyName(caller), ...(scope.user ? { user: scope.user } : {}), label: labelOf(request) },
+        };
+    }
+
+    // 2.8: the runs in the background of the tenant (of the person, when the key acts for one).
+    async function backgroundRuns(request: IncomingMessage, response: ServerResponse, caller: Caller, parts: string[], url: URL) {
+        const scope = scopeOf(request, caller);
+        need(caller, 'run');
+        const runs = runtime.background;
+        const [id, action] = parts;
+        if (!id && request.method === 'GET') {
+            const limit = Number(url.searchParams.get('limit') ?? '');
+            return send(response, 200, { runs: runs.list(scope.tenant, {
+                ...(scope.user ? { user: scope.user } : {}),
+                ...(url.searchParams.get('status') ? { status: url.searchParams.get('status')! } : {}),
+                ...(url.searchParams.get('since') ? { since: url.searchParams.get('since')! } : {}),
+                ...(limit > 0 ? { limit } : {}),
+            }) });
+        }
+        const record = id ? runs.get(scope.tenant, id, scope.user) : undefined;
+        if (!id || !record) throw new HttpError(404, 'no-run');
+        if (!action && request.method === 'GET') return send(response, 200, record);
+        if (action === 'events' && request.method === 'GET') {
+            response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache, no-transform', 'x-accel-buffering': 'no' });
+            const write = (event: RunEvent) => response.write(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+            const ends = (event: RunEvent) => event.type === 'status' && (RunService.isFinal(event.status) || event.status === 'needs-approval');
+            const after = Number(url.searchParams.get('after') ?? request.headers['last-event-id'] ?? 0) || 0;
+            let last = after;
+            const past = runs.events(scope.tenant, id, after);
+            for (const event of past) { write(event); last = event.seq; }
+            const current = runs.get(scope.tenant, id, scope.user);
+            if (!current || RunService.isFinal(current.status) || current.status === 'needs-approval' || past.some(ends)) return response.end();
+            await new Promise<void>((resolve) => {
+                const alive = setInterval(() => response.write(': ping\n\n'), 15_000);
+                const stop = runs.listen(id, (event) => {
+                    if (event.seq <= last) return;
+                    last = event.seq;
+                    write(event);
+                    if (ends(event)) finish();
+                });
+                function finish() {
+                    clearInterval(alive);
+                    stop();
+                    resolve();
+                }
+                response.on('close', finish);
+            });
+            return response.end();
+        }
+        if (action === 'cancel' && request.method === 'POST') return send(response, 200, await runs.cancel(scope.tenant, id, scope.user));
+        if ((action === 'approve' || action === 'reject') && request.method === 'POST') {
+            const body = await json(request, MAX_COMPLETION);
+            const ids = Array.isArray(body.ids) ? body.ids.map(String) : undefined;
+            const inputs = body.inputs && typeof body.inputs === 'object' && !Array.isArray(body.inputs) ? body.inputs as Record<string, unknown> : {};
+            const reason = typeof body.reason === 'string' ? body.reason.slice(0, 500) : undefined;
+            const approved = action === 'approve';
+            const decisions = (ids ?? [undefined]).map((writeId) => {
+                const input = writeId !== undefined ? inputs[writeId] : undefined;
+                return {
+                    ...(writeId !== undefined ? { id: writeId } : {}), approved,
+                    ...(approved && input && typeof input === 'object' && !Array.isArray(input) ? { input: input as Record<string, unknown> } : {}),
+                    ...(!approved && reason ? { reason } : {}),
+                };
+            });
+            return send(response, 200, await runs.decide(scope.tenant, id, decisions, runScopeOf(scope, caller, request), scope.user));
+        }
+        throw new HttpError(404, 'not found');
+    }
+
     // 2.7: the packages. The owner of one is the app of the platform key that registers it; only it replaces or
     // removes it. Every key reads the catalog: an app sees the packages of the others, and its organizations switch on
     // those they want.
@@ -602,7 +682,7 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 return send(response, 200, {
                     version: runtime.config.version,
                     harnesses: ['claude-code', 'opencode'],
-                    capabilities: { complete: true, chats: true, tools: !!runtime.deps.toolsBase, files: true, packages: true },
+                    capabilities: { complete: true, chats: true, tools: !!runtime.deps.toolsBase, files: true, packages: true, runs: true, harnessAgents: !!runtime.deps.toolsBase },
                     modules: runtime.modules.map((module) => module.name),
                     permissions: caller.kind === 'project' ? caller.key.permissions : [...PERMISSIONS],
                     ...(caller.kind === 'project' ? { tenant: caller.key.tenant } : {}),
@@ -656,17 +736,40 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 const asked = runRequestOf(body);
                 const context = contextOf(body.context);
                 if (!asked || context === null) throw new HttpError(400, 'invalid');
-                const tenant = runtime.tenant(scope.tenant)!;
-                const keys = runtime.accounts.keysFor(scope);
-                return send(response, 200, await runtime.runs.run({ ...asked, ...(context ? { context } : {}) }, {
-                    tenant: scope.tenant, completions: tenant.completions, keys, exhausted: tenant.credit.exhausted, defaults: runtime.defaults.of(scope.tenant),
-                    who: { key: keyName(caller), ...(scope.user ? { user: scope.user } : {}), label: labelOf(request) },
-                }));
+                const given = (body.options && typeof body.options === 'object' ? body.options : {}) as Record<string, unknown>;
+                const session = given.session === undefined ? undefined : String(given.session);
+                const run = { ...asked, ...(context ? { context } : {}) };
+                const runScope = runScopeOf(scope, caller, request);
+                const wait = url.searchParams.get('wait');
+                // R1: the run from start to end in this request, its writes run as they come. Writes held for a person
+                // need a run kept by the runner, to be approved later: `wait` or `async`.
+                if (wait === null && url.searchParams.get('async') !== 'true') {
+                    if (given.interactive === true) throw new HttpError(400, 'interactive-needs-wait');
+                    if (given.holdWrites === true) throw new HttpError(400, 'hold-needs-wait');
+                    return send(response, 200, await runtime.runs.run(run, runScope));
+                }
+                // 2.8: in the background, waited for at most `wait` seconds.
+                const seconds = Math.min(Math.max(Number(wait ?? 0) || 0, 0), 600);
+                const record = runtime.background.submit(run, runScope, {
+                    ...(given.holdWrites === false ? { holdWrites: false } : {}),
+                    ...(given.interactive === true ? { interactive: true } : {}),
+                    ...(session !== undefined ? { session } : {}),
+                });
+                const now = await runtime.background.wait(scope.tenant, record.runId, seconds * 1000) ?? record;
+                if (now.result && (RunService.isFinal(now.status) || now.status === 'needs-approval')) return send(response, 200, now.result);
+                return send(response, 202, { runId: now.runId, status: now.status });
+            }
+            if (area === 'runs') return await backgroundRuns(request, response, caller, rest, url);
+            if (area === 'sessions' && rest.length === 1 && request.method === 'DELETE') {
+                const scope = scopeOf(request, caller);
+                need(caller, 'run');
+                return send(response, 200, { deleted: runtime.background.deleteSession(scope.tenant, rest[0]!) });
             }
             throw new HttpError(404, 'not found');
         } catch (error) {
             if (error instanceof HttpError) return send(response, error.status, { error: error.message, ...error.extra });
             if (error instanceof PackageError) return send(response, error.status, { error: error.message, ...(error.problems ? { problems: error.problems } : {}) });
+            if (error instanceof RunError) return send(response, error.status, { error: error.message });
             if (error instanceof RegistryError || error instanceof ChatError) return send(response, error.status, { error: error.message });
             if (error instanceof CompletionError) return send(response, error.status, { error: error.message, ...(error.until ? { until: error.until } : {}) });
             log('request failed', { error: (error as Error).message });

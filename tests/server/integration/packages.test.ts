@@ -100,7 +100,7 @@ describe('packages over HTTP', () => {
         expect(created.json).toMatchObject({ result: 'created', package: { name: 'cms/read_sitemap', owner: 'cms', status: 'ready' } });
         expect((await put(cms, 'tool', 'read_sitemap', archiveOf(files))).json.result).toBe('unchanged');
         expect((await put(cms, 'tool', 'read_sitemap', archiveOf(toolFiles('read_sitemap', '2.0.0')), 'sha256:bad')).json).toMatchObject({ error: 'digest mismatch' });
-        expect((await put(cms, 'agent', 'classifier', archiveOf(agentFiles('classifier', { execution: 'harness' })))).json).toMatchObject({ error: 'invalid manifest', problems: ['execution "harness" comes with phase R2'] });
+        expect((await put(cms, 'agent', 'classifier', archiveOf(agentFiles('classifier', { tools: ['read_sitemap'] })))).json).toMatchObject({ error: 'invalid manifest', problems: ['an agent "model" uses no tools: execution "harness" for an agent with tools'] });
         // The catalog is for every key, a tenant's too.
         const key = await tenant('acme');
         expect((await call('GET', '/v1/packages', { key })).json.packages).toMatchObject([{ name: 'cms/read_sitemap', version: '1.0.0' }]);

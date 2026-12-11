@@ -75,8 +75,23 @@ the data of an app: they get it in their input, and their output is what the app
 
 `client.run({ kind, name: '<owner>/<name>', input })` runs one synchronously: a tool in a container of its own
 (Node or Python, no network unless it declares it, its limits), an agent `model` as one answer of the model of the
-organization. Agents `harness`, workflows, runs in the background and approvals come with the next phases
-(runner #4). Settings: `TOOL_IMAGE_NODE`, `TOOL_IMAGE_PYTHON`, `TOOL_MEMORY`, `TOOL_CPUS`, `MAX_TOOLS_PER_TENANT`.
+organization. Settings: `TOOL_IMAGE_NODE`, `TOOL_IMAGE_PYTHON`, `TOOL_MEMORY`, `TOOL_CPUS`, `MAX_TOOLS_PER_TENANT`.
+
+### Agents with tools and runs in the background (2.8)
+
+An agent `execution: "harness"` works in a chat container of Claude Code or opencode (the account of the
+organization) with the tools it declares (20 at most), each called as an MCP tool and run in its own container as
+above; its skills (`skills/`) are where the harness reads them, and it may write files in its work area (no shell).
+Its final answer is JSON checked against the output schema of the command.
+
+`client.run(request, { wait: 30 })` or `{ async: true }` runs in the background: queued per organization
+(`MAX_QUEUED_PER_TENANT`, then `429 queue-full`), kept on the volume (`RUN_RETENTION_DAYS`), followed with
+`getRun`, `runs` and `runEvents` (server-sent events). There the writes of the tools (`effect: "write"`) wait for
+a person: the run ends `needs-approval` with its `writes`, `approveRun` runs them (or `rejectRun` skips them) and
+the agent is told and answers again; with `options.interactive` each write is asked as it comes. `options.session`
+keeps the work area of an agent between runs (`WORKSPACE_TTL_HOURS`, `deleteSession`). A restart ends the runs
+under way as `error: interrupted`; those waiting for a person stay. Without `wait` or `async` a run stays
+synchronous, as in 2.7: its writes run as they come.
 
 ## The package `@llmnative/runner`
 

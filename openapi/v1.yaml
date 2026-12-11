@@ -271,16 +271,52 @@ paths:
       responses: { '200': { description: '{ fields, missing }' }, '400': { description: 'invalid | unknown field' }, '404': { description: no-package } }
   /v1/run:
     post:
-      summary: (tenant, run, 2.7) Runs a package switched on for the tenant, synchronously
-      parameters: [{ $ref: '#/components/parameters/tenant' }, { $ref: '#/components/parameters/user' }]
-      requestBody: { content: { application/json: { schema: { type: object, properties: { kind: { enum: [agent, tool] }, name: { type: string, description: '<owner>/<name>' }, command: { type: string, description: 'Of an agent; optional when it has one' }, input: { type: object }, context: { type: object }, options: { type: object, properties: { provider: { type: string }, model: { type: string }, effort: { type: string }, threshold: { type: number } } } }, required: [kind, name, input] } } } }
+      summary: (tenant, run, 2.7) Runs a package switched on for the tenant; synchronously without wait or async (as in 2.7), in the background with them (2.8)
+      parameters:
+        - { $ref: '#/components/parameters/tenant' }
+        - { $ref: '#/components/parameters/user' }
+        - { name: wait, in: query, schema: { type: integer, minimum: 0, maximum: 600 }, description: '2.8: in the background; the outcome in this answer if it comes within these seconds' }
+        - { name: async, in: query, schema: { type: boolean }, description: '2.8: in the background; the answer at once (202)' }
+      requestBody: { content: { application/json: { schema: { type: object, properties: { kind: { enum: [agent, tool] }, name: { type: string, description: '<owner>/<name>' }, command: { type: string, description: 'Of an agent; optional when it has one' }, input: { type: object }, context: { type: object }, options: { type: object, properties: { provider: { type: string }, model: { type: string }, effort: { type: string }, threshold: { type: number }, holdWrites: { type: boolean, description: '2.8, with wait or async only: the writes of its tools wait for a person (default true there)' }, interactive: { type: boolean, description: '2.8, with wait or async only: each write is asked as an event approval-required and waits for approve|reject while the run goes on' }, session: { type: string, pattern: '^[A-Za-z0-9_-]{1,80}$', description: '2.8: the work area of an agent "harness" kept between the runs of this session' } } } }, required: [kind, name, input] } } } }
       responses:
-        '200': { description: '{ runId, status: ok|below-threshold|no-credit|error, output?, error?: timeout|exit|invalid-output|failed, problems?, usage?, paidBy?, model?, until? }. A tool runs in a container of its own (no network unless it declares one, its configuration in RUNNER_TOOL_CONFIG, the input on stdin, JSON on stdout); an agent "model" is one answer of the model of the tenant.' }
-        '400': { description: 'invalid | no-command' }
+        '200': { description: '{ runId, status: ok|below-threshold|no-credit|needs-approval|cancelled|error, output?, error?: timeout|exit|invalid-output|failed|interrupted, problems?, usage?, paidBy?, model?, until?, writes? [{ id, tool, input, status: pending|done|failed|rejected, output?, error?, reason? }] }. A tool runs in a container of its own (no network unless it declares one, its configuration in RUNNER_TOOL_CONFIG, the input on stdin, JSON on stdout); an agent "model" is one answer of the model of the tenant; an agent "harness" (2.8) works in a chat container of Claude Code or opencode with its tools, each run in its own container. With wait, the outcome once final or needs-approval.' }
+        '202': { description: '2.8, with wait or async: { runId, status: queued|running } — follow it with GET /v1/runs/{id} or its events' }
+        '400': { description: 'invalid | no-command | interactive-needs-wait | hold-needs-wait | invalid-session' }
         '404': { description: no-package }
-        '409': { description: 'not-active | broken | needs-config (problems: the fields missing) | no-provider | no-model' }
+        '409': { description: 'not-active | broken | needs-config (problems: the fields missing) | tool-not-active (problems: the tools of the agent off) | no-provider | no-model | no-harness' }
         '422': { description: 'invalid-input (problems)' }
-        '429': { description: busy }
+        '429': { description: 'busy | queue-full (2.8: MAX_QUEUED_PER_TENANT runs waiting)' }
+  /v1/runs:
+    get:
+      summary: (tenant, run, 2.8) The runs in the background of the tenant — of the person, with X-Runner-User — the latest first
+      parameters: [{ name: status, in: query, schema: { type: string } }, { name: since, in: query, schema: { type: string, format: date-time } }, { name: limit, in: query, schema: { type: integer, maximum: 500 }, description: "default 100" }]
+      responses: { '200': { description: '{ runs: [{ runId, tenant, user?, kind, name, command?, status: queued|running|ok|below-threshold|no-credit|needs-approval|cancelled|error, createdAt, startedAt?, endedAt?, result?, session? }] }' } }
+  /v1/runs/{id}:
+    get:
+      summary: (tenant, run, 2.8) A run in the background; kept RUN_RETENTION_DAYS (30)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: 'The run (as in GET /v1/runs)' }, '404': { description: no-run } }
+  /v1/runs/{id}/events:
+    get:
+      summary: (tenant, run, 2.8) Its events as server-sent events, from the first (or after ?after= / Last-Event-ID); the stream ends when the run ends or waits for a person
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }, { name: after, in: query, schema: { type: integer } }]
+      responses: { '200': { description: 'text/event-stream; each event id: <seq>, event: <type>, data: { seq, at, type: status|step|text|tool-call|tool-result|approval-required, … }; a ping comment every 15 seconds' } }
+  /v1/runs/{id}/cancel:
+    post:
+      summary: (tenant, run, 2.8) Stops a run queued, running or waiting for a person
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: 'The run, cancelled' }, '404': { description: no-run } }
+  /v1/runs/{id}/{decision}:
+    post:
+      summary: (tenant, run, 2.8) approve runs the writes held (all, or those in ids; inputs corrects the input of one by its id), reject skips them with a reason; the agent is told and gives its final answer
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }, { name: decision, in: path, required: true, schema: { enum: [approve, reject] } }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { ids: { type: array, items: { type: string } }, inputs: { type: object }, reason: { type: string } } } } } }
+      responses: { '200': { description: 'The run' }, '404': { description: no-run }, '409': { description: nothing-to-approve } }
+  /v1/sessions/{id}:
+    delete:
+      summary: (tenant, run, 2.8) Takes away the work area of a session (otherwise WORKSPACE_TTL_HOURS after its last run)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: '{ deleted }' } }
   /v1/chats:
     post:
       summary: (chat) A chat of the person; tools need chat:tools

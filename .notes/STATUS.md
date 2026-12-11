@@ -2,6 +2,7 @@
 
 | Versione | Stato | Note |
 |---|---|---|
+| 2.8.0 | ✅ pubblicata | Fase R2 (issue #5): agenti `harness` con i loro tools, run in background con coda, eventi, scritture in attesa di una persona (approve/reject, interattivo), sessioni, ripresa dopo un riavvio. `POST /v1/run` senza `wait`/`async` resta sincrono. Da provare su un runner vero: harness con tools nei container. |
 | 2.7.0 | ✅ pubblicata | Pacchetti, fase R1 (issue #4): sotto agenti `model` e tools (Node, Python) registrati dalle app proprietarie, attivi e configurati per tenant, `POST /v1/run` sincrono. Da provare su un runner vero: il container dei tools (`dockerToolHost`). |
 | 2.0.0 | ✅ pronta | Tenant = organizzazione (issue #1, fase 1 del riordino di Agentico): chiavi di piattaforma per app che vedono le organizzazioni che creano o che l'admin concede; etichette app e progetto sui lanci; migrazione da `<app>-<org>` con unione degli account. |
 | 1.0.0 | 🔄 in rilascio | Estratto da Playbook 0.53.0 (storia mantenuta). API v1, account per persona, installer, console, pacchetto. |

@@ -89,7 +89,7 @@ export type RunnerToolManifest = {
     config: RunnerPackageConfigField[]; timeoutSeconds: number;
 };
 export type RunnerAgentManifest = {
-    kind: 'agent'; name: string; version: string; label: string; description: string; execution: 'model';
+    kind: 'agent'; name: string; version: string; label: string; description: string; execution: 'model' | 'harness';
     defaults: { provider?: string; model?: string; effort?: string; threshold?: number };
     commands: Array<{ name: string; summary: string; instruction: string; inputSchema: Record<string, unknown>; outputSchema: Record<string, unknown> }>;
     tools: string[];
@@ -103,12 +103,39 @@ export type RunnerActivePackages = { agents: string[]; tools: string[] };
 export type RunnerToolConfigView = { fields: Array<RunnerPackageConfigField & { given: boolean }>; missing: string[] };
 export type RunnerRunRequest = {
     kind: RunnerPackageKind; name: string; command?: string; input: Record<string, unknown>; context?: RunnerLaunchContext;
-    options?: { provider?: string; model?: string; effort?: string; threshold?: number };
+    options?: {
+        provider?: string; model?: string; effort?: string; threshold?: number;
+        /** 2.8: the writes of its tools wait for a person (with `wait` or `async` only; there, so by default unless `false`). */
+        holdWrites?: boolean;
+        /** 2.8: a person follows the run and approves each write as it comes (with `wait` or `async` only). */
+        interactive?: boolean;
+        /** 2.8: the work area of an agent "harness" kept between the runs of this session. */
+        session?: string;
+    };
 };
+/** 2.8: a write a tool of an agent proposed, held for a person. */
+export type RunnerHeldWrite = { id: string; tool: string; input: Record<string, unknown>; status: 'pending' | 'done' | 'failed' | 'rejected'; output?: unknown; error?: string; reason?: string };
+export type RunnerRunStatus = 'ok' | 'below-threshold' | 'no-credit' | 'needs-approval' | 'cancelled' | 'error';
 export type RunnerRun = {
-    runId: string; status: 'ok' | 'below-threshold' | 'no-credit' | 'error'; output?: unknown; error?: string; problems?: string[];
+    runId: string; status: RunnerRunStatus; output?: unknown; error?: string; problems?: string[];
     usage?: RunnerUsage; paidBy?: RunnerPaidBy; model?: string; until?: string;
+    /** 2.8: the writes held for a person, and what became of them. */
+    writes?: RunnerHeldWrite[];
 };
+/** 2.8: a run in the background, as the runner keeps it. */
+export type RunnerRunRecord = {
+    runId: string; tenant: string; user?: string; kind: RunnerPackageKind; name: string; command?: string;
+    status: 'queued' | 'running' | RunnerRunStatus; createdAt: string; startedAt?: string; endedAt?: string; result?: RunnerRun; session?: string;
+};
+/** 2.8: what a run in the background says as it goes. */
+export type RunnerRunEvent = { seq: number; at: string } & (
+    | { type: 'status'; status: RunnerRunRecord['status']; result?: RunnerRun }
+    | { type: 'step'; id: string; label: string; status: 'running' | 'done' }
+    | { type: 'text'; text: string }
+    | { type: 'tool-call'; id: string; tool: string; input: Record<string, unknown> }
+    | { type: 'tool-result'; id: string; tool: string; status: 'ok' | 'error' | 'held'; output?: unknown; error?: string }
+    | { type: 'approval-required'; write: RunnerHeldWrite }
+);
 
 /** The default of a provider for a tenant (2.4). */
 export type RunnerProviderDefault = { model?: string; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' };
@@ -392,9 +419,71 @@ export class RunnerClient {
         return this.request('PUT', `/v1/tenant/packages/tool/${encodeURIComponent(owner)}/${encodeURIComponent(tool)}/config`, values);
     }
 
-    /** Runs a package switched on for the tenant, synchronously (needs `run`). */
-    run(request: RunnerRunRequest): Promise<RunnerRun> {
-        return this.request('POST', '/v1/run', request);
+    /**
+     * Runs a package switched on for the tenant (needs `run`). Without `how`, synchronously (as in 2.7). 2.8: with
+     * `wait` (seconds, up to 600) or `async`, in the background: the outcome if it is there in time (or the run waits
+     * for a person), else `{ runId, status }` to follow with `getRun` or `runEvents`.
+     */
+    run(request: RunnerRunRequest, how: { wait?: number; async?: boolean } = {}): Promise<RunnerRun | { runId: string; status: 'queued' | 'running' }> {
+        const query = how.wait !== undefined ? `?wait=${Math.max(0, Math.round(how.wait))}` : how.async ? '?async=true' : '';
+        return this.request('POST', `/v1/run${query}`, request);
+    }
+
+    /** 2.8: the runs in the background of the tenant (or of the person), the latest first. */
+    async runs(filter: { status?: RunnerRunRecord['status']; since?: string; limit?: number } = {}): Promise<RunnerRunRecord[]> {
+        const query = new URLSearchParams(Object.entries(filter).filter(([, value]) => value !== undefined).map(([name, value]) => [name, String(value)])).toString();
+        return (await this.request<{ runs: RunnerRunRecord[] }>('GET', `/v1/runs${query ? `?${query}` : ''}`)).runs;
+    }
+
+    /** 2.8: a run in the background. */
+    getRun(runId: string): Promise<RunnerRunRecord> {
+        return this.request('GET', `/v1/runs/${encodeURIComponent(runId)}`);
+    }
+
+    /** 2.8: the events of a run, from `after` on, as they come; they end when it ends or waits for a person. */
+    async *runEvents(runId: string, after?: number, signal?: AbortSignal): AsyncIterable<RunnerRunEvent> {
+        const query = after !== undefined ? `?after=${after}` : '';
+        const response = await (this.options.fetch ?? fetch)(`${this.options.url}/v1/runs/${encodeURIComponent(runId)}/events${query}`, { headers: await this.headers(false), ...(signal ? { signal } : {}) });
+        if (!response.ok || !response.body) throw new RunnerError(response.status, await errorOf(response));
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        for (;;) {
+            const { done, value } = await reader.read();
+            buffer += decoder.decode(value ?? new Uint8Array(), { stream: !done });
+            const blocks = buffer.split('\n\n');
+            buffer = done ? '' : blocks.pop() ?? '';
+            for (const block of blocks) {
+                const data = block.split('\n').filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trimStart()).join('\n');
+                if (!data) continue;
+                try {
+                    yield JSON.parse(data) as RunnerRunEvent;
+                } catch {
+                    // Not an event.
+                }
+            }
+            if (done) return;
+        }
+    }
+
+    /** 2.8: runs the writes held by a run (all, or those named; `inputs` corrects the input of one by its id). */
+    approveRun(runId: string, writes: { ids?: string[]; inputs?: Record<string, Record<string, unknown>> } = {}): Promise<RunnerRunRecord> {
+        return this.request('POST', `/v1/runs/${encodeURIComponent(runId)}/approve`, writes);
+    }
+
+    /** 2.8: skips the writes held by a run (all, or those named), with why. */
+    rejectRun(runId: string, writes: { ids?: string[]; reason?: string } = {}): Promise<RunnerRunRecord> {
+        return this.request('POST', `/v1/runs/${encodeURIComponent(runId)}/reject`, writes);
+    }
+
+    /** 2.8: stops a run (queued, running or waiting for a person). */
+    cancelRun(runId: string): Promise<RunnerRunRecord> {
+        return this.request('POST', `/v1/runs/${encodeURIComponent(runId)}/cancel`);
+    }
+
+    /** 2.8: takes away the work area of a session. */
+    async deleteSession(session: string): Promise<boolean> {
+        return (await this.request<{ deleted: boolean }>('DELETE', `/v1/sessions/${encodeURIComponent(session)}`)).deleted;
     }
 
     models(): Promise<RunnerModels> {
@@ -421,16 +510,7 @@ export class RunnerClient {
 
     private async *stream(path: string, body: unknown, signal?: AbortSignal): AsyncIterable<RunnerChatEvent> {
         const response = await (this.options.fetch ?? fetch)(`${this.options.url}${path}`, { method: 'POST', headers: await this.headers(true), body: JSON.stringify(body), ...(signal ? { signal } : {}) });
-        if (!response.ok || !response.body) {
-            let code = `http-${response.status}`;
-            try {
-                const data = await response.json() as { error?: string };
-                if (data.error) code = data.error;
-            } catch {
-                // Said by its status.
-            }
-            throw new RunnerError(response.status, code);
-        }
+        if (!response.ok || !response.body) throw new RunnerError(response.status, await errorOf(response));
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
@@ -452,6 +532,17 @@ export class RunnerClient {
             if (done) return;
         }
     }
+}
+
+/** The error code of an answer that is not ok: its `error`, else its status. */
+async function errorOf(response: Response): Promise<string> {
+    try {
+        const data = await response.json() as { error?: string };
+        if (data.error) return data.error;
+    } catch {
+        // Said by its status.
+    }
+    return `http-${response.status}`;
 }
 
 // ── For the backend of a host ───────────────────────────────────────────────────────────────────────────────

@@ -56,7 +56,8 @@ export type AgentManifest = {
     version: string;
     label: string;
     description: string;
-    execution: 'model';
+    /** 2.8: `harness` works in a harness of the runner with its tools; `model` is one answer of the model. */
+    execution: 'model' | 'harness';
     defaults: { provider?: string; model?: string; effort?: string; threshold?: number };
     commands: AgentCommand[];
     tools: string[];
@@ -158,8 +159,7 @@ export function manifestOf(kind: PackageKind, name: string, files: TarFile[]): {
         };
     }
     if (!str(given.label, 1, 120)) problems.push('label is required (120 characters at most)');
-    if (given.execution === 'harness') problems.push('execution "harness" comes with phase R2');
-    else if (given.execution !== 'model') problems.push('execution must be "model"');
+    if (given.execution !== 'model' && given.execution !== 'harness') problems.push('execution must be "model" or "harness"');
     const defaults = given.defaults ?? {};
     if (!object(defaults)) problems.push('defaults must be an object');
     else {
@@ -186,12 +186,13 @@ export function manifestOf(kind: PackageKind, name: string, files: TarFile[]): {
     }
     const tools = given.tools ?? [];
     if (!Array.isArray(tools) || !tools.every((tool) => typeof tool === 'string' && (PACKAGE_NAME.test(tool) || FULL_NAME.test(tool)))) problems.push('tools must be a list of names of tools');
-    else if (tools.length) problems.push('an agent "model" uses no tools until phase R2');
+    else if (tools.length && given.execution === 'model') problems.push('an agent "model" uses no tools: execution "harness" for an agent with tools');
+    else if (tools.length > 20) problems.push('tools: 20 at most');
     if (problems.length) return { problems };
     const preset = defaults as Record<string, unknown>;
     return {
         manifest: {
-            kind: 'agent', name, version: String(given.version), label: String(given.label), description: String(given.description), execution: 'model',
+            kind: 'agent', name, version: String(given.version), label: String(given.label), description: String(given.description), execution: given.execution as 'model' | 'harness',
             defaults: {
                 ...(typeof preset.provider === 'string' ? { provider: preset.provider } : {}),
                 ...(typeof preset.model === 'string' ? { model: preset.model } : {}),

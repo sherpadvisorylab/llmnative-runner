@@ -36,8 +36,11 @@ describe('manifests', () => {
         expect('problems' in wrong && wrong.problems).toEqual(expect.arrayContaining([
             'name must be "other", as in the address', 'version must be a version (1.2.3)', 'runtime must be one of node24, python3', 'timeoutSeconds must be from 1 to 300',
         ]));
-        const harness = manifestOf('agent', 'classifier', agentFiles('classifier', { execution: 'harness', tools: ['read_sitemap'] }));
-        expect('problems' in harness && harness.problems).toEqual(['execution "harness" comes with phase R2', 'an agent "model" uses no tools until phase R2']);
+        expect(manifestOf('agent', 'classifier', agentFiles('classifier', { execution: 'harness', tools: ['read_sitemap'] }))).toMatchObject({ manifest: { execution: 'harness', tools: ['read_sitemap'] } });
+        const model = manifestOf('agent', 'classifier', agentFiles('classifier', { tools: ['read_sitemap'] }));
+        expect('problems' in model && model.problems).toEqual(['an agent "model" uses no tools: execution "harness" for an agent with tools']);
+        const many = manifestOf('agent', 'classifier', agentFiles('classifier', { execution: 'harness', tools: Array.from({ length: 21 }, (_, i) => 't' + i) }));
+        expect('problems' in many).toBe(true);
         const instruction = manifestOf('agent', 'classifier', agentFiles().slice(0, 1));
         expect('problems' in instruction && instruction.problems).toEqual(['commands/0.instruction must name a file of the package']);
         expect(manifestOf('tool', 'x', [file('agentico.json', { kind: 'workflow' })])).toEqual({ problems: ['workflow packages come with phase R3'] });

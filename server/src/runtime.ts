@@ -13,6 +13,7 @@ import type { RunnerModule } from './modules.ts';
 import { Registry } from './registry.ts';
 import { PackageStore, TenantPackages } from './packages.ts';
 import { PackageRunner, type ToolHost } from './run.ts';
+import { RunService } from './runs.ts';
 
 // Everything the runner holds while it runs: its tenants and keys (registry), the accounts of every scope, and for
 // each tenant its chats, answers and credit. One object, created by main.ts (or by a test with fakes).
@@ -57,6 +58,8 @@ export class Runtime {
     readonly packages: PackageStore;
     readonly tenantPackages: TenantPackages;
     readonly runs: PackageRunner;
+    /** 2.8: the runs in the background, their queue and their events. */
+    readonly background: RunService;
     readonly deps: RuntimeDeps;
     private readonly tenants = new Map<string, TenantRuntime>();
     private readonly adminToken: string;
@@ -80,6 +83,15 @@ export class Runtime {
             images: deps.config.toolImages,
             maxToolsPerTenant: deps.config.maxToolsPerTenant,
             log: deps.log,
+            ...(deps.now ? { now: deps.now } : {}),
+        });
+        this.background = new RunService({
+            dataDir: dir,
+            runner: this.runs,
+            log: deps.log,
+            maxQueuedPerTenant: deps.config.maxQueuedPerTenant,
+            retentionDays: deps.config.runRetentionDays,
+            workspaceTtlHours: deps.config.workspaceTtlHours,
             ...(deps.now ? { now: deps.now } : {}),
         });
     }
@@ -166,6 +178,7 @@ export class Runtime {
     /** Closes the chats idle for long, of every tenant. */
     async sweep() {
         for (const tenant of this.tenants.values()) await tenant.chats.sweep();
+        this.background.sweep();
     }
 
     async stop() {

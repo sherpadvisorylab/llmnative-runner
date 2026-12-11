@@ -32,6 +32,10 @@ export interface RunnerConfig {
     maxToolsPerTenant: number;
     toolMemory: string;
     toolCpus: number;
+    /** 2.8: runs waiting in the queue of a tenant, at most; how long ended runs are kept; how long a work area unused. */
+    maxQueuedPerTenant: number;
+    runRetentionDays: number;
+    workspaceTtlHours: number;
 }
 
 export class ConfigError extends Error {}
@@ -65,5 +69,8 @@ export function readConfig(env: Vars = process.env): RunnerConfig {
         maxToolsPerTenant: positive(env, 'MAX_TOOLS_PER_TENANT', 2),
         toolMemory: env.TOOL_MEMORY || '512m',
         toolCpus: Number(env.TOOL_CPUS) > 0 ? Number(env.TOOL_CPUS) : 1,
+        maxQueuedPerTenant: positive(env, 'MAX_QUEUED_PER_TENANT', 50),
+        runRetentionDays: positive(env, 'RUN_RETENTION_DAYS', 30),
+        workspaceTtlHours: positive(env, 'WORKSPACE_TTL_HOURS', 72),
     };
 }
