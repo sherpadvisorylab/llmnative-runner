@@ -4,6 +4,43 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.9.0] - 2026-12-11
+
+### Added
+- Workflows (runner #6, phase R3 of the runner by packages): work in the background that starts by itself.
+  - Package `kind: "workflow"` (`PUT /v1/packages/workflow/<name>`): triggers `webhook`, `schedule` (cron of 5
+    fields, in a time zone) and `run`; `routing` from the state of an object to an agent and command; `handoff`;
+    `rules` (claim, objects per event, `onError`, `chain`/`maxSteps`, `holdWrites`, `approveApply`); its
+    `agents` and `tools`; its `config` per organization; hooks `verify`, `select`, `apply` in Node or Python, each
+    run as a tool in a container of its own (`RUNNER_HOOK`, `RUNNER_TOOL_CONFIG`). Broken while its agents or tools
+    are missing.
+  - A deterministic engine: verify → select → the route the source gives (its dispatch) or the routing by state → a
+    claim per object (one run at a time, it expires) → a run of the agent in the background with
+    `origin: { workflow, trigger, object, step }` → apply (with `onError` when it failed or was interrupted) → released.
+    The state of the hooks is kept per organization (1 MB). A restart applies the steps of the runs interrupted.
+  - Activation: `PUT /v1/tenant/packages` takes `workflows` (`409 workflow-incomplete` with what is missing);
+    `GET /v1/tenant/workflows[/<owner>/<name>]`, `…/schedules` (`GET|PUT`: an expression of its own, off, the
+    zone), `…/webhooks/<trigger>/rotate`, `…/applies/<run>/approve|reject`; `GET|PUT
+    /v1/tenant/packages/workflow/<owner>/<name>/config`.
+  - `POST /hooks/wh_<id>`: the webhook of a workflow of an organization, public, at an address nobody guesses;
+    `202` then `verify`; `404` when the workflow is off, `413` over 1 MB, `429` over `WEBHOOKS_PER_MINUTE`.
+  - `POST /v1/run` with `kind: "workflow"`: a workflow started by hand with an event (`202 { launched, skipped }`).
+  - `PUT /v1/platform/notify`: the app hears of the runs of its workflows (started, needs-approval,
+    apply-approval, finished) with a POST signed with HMAC, in order, tried again; `GET /v1/runs?origin=&since=`.
+  - Client: `tenantWorkflows`, `tenantWorkflow`, `workflowConfig`, `setWorkflowConfig`, `workflowSchedules`,
+    `setWorkflowSchedules`, `rotateWebhook`, `decideApply`, `runWorkflow`, `notify`, `setNotify`; types
+    `RunnerWorkflowManifest`, `RunnerWorkflowView`, `RunnerRunOrigin`, `RunnerNotification`.
+- Runs that do not stop for a person: `options.writes: "auto"` — the writes of the tools run at once and stay in
+  `writes` with `approvedBy: "auto"` (and on the events); `"hold"` holds them, as in 2.8. The runs of a workflow are
+  `auto` unless `rules.holdWrites` (all, or some tools).
+- `/v1/info` capability `workflows`.
+
+### Changed
+- `RunnerClient.run(request)` without `how` is typed `RunnerRun` (overloads); with `how`, the union as in 2.8.
+- `GET /v1/runs?since=` reads when a run last changed (`updatedAt`), not only when it was made.
+- `holdWrites: false` in the background is `writes: "auto"`: its writes are now kept in the run.
+- `RunnerActivePackages` has `workflows` (optional in the type: a list without it switches every workflow off).
+
 ## [2.8.0] - 2026-12-11
 
 ### Added

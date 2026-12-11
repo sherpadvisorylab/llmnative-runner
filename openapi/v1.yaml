@@ -238,7 +238,7 @@ paths:
       summary: (platform of an app, 2.7) Takes away every package of the app (it disconnects the runner)
       responses: { '200': { description: '{ removed: [{ kind, name }] }' }, '403': { description: 'forbidden | no-app' } }
   /v1/packages/{kind}/{name}:
-    parameters: [{ name: kind, in: path, required: true, schema: { enum: [agent, tool] } }, { name: name, in: path, required: true, schema: { type: string, pattern: '^[a-z][a-z0-9_-]{0,62}$' } }]
+    parameters: [{ name: kind, in: path, required: true, schema: { enum: [agent, tool, workflow] } }, { name: name, in: path, required: true, schema: { type: string, pattern: '^[a-z][a-z0-9_-]{0,62}$' } }]
     put:
       summary: (platform of an app, 2.7) Registers or replaces a package of the app; the owner is the app of the key
       parameters: [{ name: x-package-digest, in: header, schema: { type: string }, description: 'sha256:<hex> of the sorted lines "<path>\0<sha256 of the file>\n"; checked when given' }]
@@ -255,11 +255,11 @@ paths:
   /v1/tenant/packages:
     get:
       summary: (tenant, packages:tenant, 2.7) The packages switched on for the tenant
-      responses: { '200': { description: '{ agents: [<owner>/<name>], tools: [<owner>/<name>] }' } }
+      responses: { '200': { description: '{ agents: [<owner>/<name>], tools: [<owner>/<name>], workflows: [<owner>/<name>] (2.9) }' } }
     put:
       summary: (tenant, packages:tenant, 2.7) Replaces the list (a copy of what Agentico keeps per organization)
-      requestBody: { content: { application/json: { schema: { type: object, properties: { agents: { type: array, items: { type: string } }, tools: { type: array, items: { type: string } } } } } } }
-      responses: { '200': { description: '{ agents, tools }' }, '400': { description: invalid } }
+      requestBody: { content: { application/json: { schema: { type: object, properties: { agents: { type: array, items: { type: string } }, tools: { type: array, items: { type: string } }, workflows: { type: array, items: { type: string }, description: '2.9: a workflow switches on only with its agents, the tools of its agents and its own, and its configuration; on, its webhooks get an address' } } } } } }
+      responses: { '200': { description: '{ agents, tools, workflows }' }, '400': { description: invalid }, '409': { description: 'workflow-incomplete (problems: what is missing); nothing changed' } }
   /v1/tenant/packages/tool/{owner}/{name}/config:
     parameters: [{ name: owner, in: path, required: true, schema: { type: string } }, { name: name, in: path, required: true, schema: { type: string } }]
     get:
@@ -269,28 +269,82 @@ paths:
       summary: (tenant, packages:tenant, 2.7) Sets the values given (strings), takes away those given as null
       requestBody: { content: { application/json: { schema: { type: object, additionalProperties: { type: [string, 'null'] } } } } }
       responses: { '200': { description: '{ fields, missing }' }, '400': { description: 'invalid | unknown field' }, '404': { description: no-package } }
+  /v1/tenant/packages/workflow/{owner}/{name}/config:
+    parameters: [{ name: owner, in: path, required: true, schema: { type: string } }, { name: name, in: path, required: true, schema: { type: string } }]
+    get:
+      summary: (tenant, packages:tenant, 2.9) Which values of a workflow the tenant gave (the secret of its webhook, the access to its source) — never the values
+      responses: { '200': { description: '{ fields: [{ name, label?, secret, required, given }], missing: [name] }' } }
+    put:
+      summary: (tenant, packages:tenant, 2.9) Sets the values given (strings), takes away those given as null; its hooks get them in RUNNER_TOOL_CONFIG
+      requestBody: { content: { application/json: { schema: { type: object, additionalProperties: { type: [string, 'null'] } } } } }
+      responses: { '200': { description: '{ fields, missing }' }, '400': { description: 'invalid | unknown field' }, '404': { description: no-package } }
+  /v1/tenant/workflows:
+    get:
+      summary: (tenant, packages:tenant, 2.9) The workflows of the catalog for the tenant, on or off, with their triggers
+      responses: { '200': { description: '{ workflows: [WorkflowView] } — WorkflowView { name, version, label, active, triggers: [{ id, type: webhook|schedule|run, enabled, path?, url? (webhook), cron?, default?, timezone? (schedule) }], config: { fields, missing }, pendingApplies: [{ runId, key, agent }] }' } }
+  /v1/tenant/workflows/{owner}/{name}:
+    parameters: [{ name: owner, in: path, required: true, schema: { type: string } }, { name: name, in: path, required: true, schema: { type: string } }]
+    get:
+      summary: (tenant, packages:tenant, 2.9) A workflow for the tenant — the address of each webhook (path, and url with PUBLIC_URL), given when it is switched on
+      responses: { '200': { description: WorkflowView }, '404': { description: no-package } }
+  /v1/tenant/workflows/{owner}/{name}/schedules:
+    parameters: [{ name: owner, in: path, required: true, schema: { type: string } }, { name: name, in: path, required: true, schema: { type: string } }]
+    get:
+      summary: (tenant, packages:tenant, 2.9) Its times for the tenant
+      responses: { '200': { description: '{ schedules: [{ id, type: schedule, default, cron?, enabled, timezone }] }' }, '409': { description: not-active } }
+    put:
+      summary: (tenant, packages:tenant, 2.9) A schedule gets an expression of its own (5 fields), false (off) or null (the manifest's again); timezone (IANA, null for the manifest's or UTC) for all. A time passed while the runner was stopped is not recovered
+      requestBody: { content: { application/json: { schema: { type: object, properties: { timezone: { type: [string, 'null'] }, schedules: { type: object, additionalProperties: { oneOf: [{ type: string }, { const: false }, { type: 'null' }] } } } } } } }
+      responses: { '200': { description: '{ schedules }' }, '400': { description: 'invalid (problems)' }, '409': { description: not-active } }
+  /v1/tenant/workflows/{owner}/{name}/webhooks/{trigger}/rotate:
+    post:
+      summary: (tenant, packages:tenant, 2.9) A new address for a webhook; the old one answers 404 from now
+      parameters: [{ name: owner, in: path, required: true, schema: { type: string } }, { name: name, in: path, required: true, schema: { type: string } }, { name: trigger, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: WorkflowView }, '404': { description: no-trigger }, '409': { description: not-active } }
+  /v1/tenant/workflows/{owner}/{name}/applies/{runId}/{decision}:
+    post:
+      summary: (tenant, run, 2.9) An apply waiting for a person (rules.approveApply) runs, or the object is released as it is
+      parameters: [{ name: owner, in: path, required: true, schema: { type: string } }, { name: name, in: path, required: true, schema: { type: string } }, { name: runId, in: path, required: true, schema: { type: string } }, { name: decision, in: path, required: true, schema: { enum: [approve, reject] } }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { reason: { type: string } } } } } }
+      responses: { '200': { description: WorkflowView }, '409': { description: nothing-to-apply } }
+  /v1/platform/notify:
+    get:
+      summary: (platform of an app, 2.9) Where the app hears of the runs of its workflows
+      responses: { '200': { description: '{ url: string|null }' }, '403': { description: no-app } }
+    put:
+      summary: '(platform of an app, 2.9) Sets it (url null takes it away). The runner POSTs { type: run, event: started|needs-approval|apply-approval|finished, tenant, runId, status, origin, at, result? } with x-runner-timestamp and x-runner-signature sha256=<HMAC-SHA256 of "<timestamp>.<body>" with the secret>, in order per app, tried again 5 times (1 s … 10 min); then GET /v1/runs?origin=workflow&since= to catch up'
+      requestBody: { content: { application/json: { schema: { type: object, properties: { url: { type: [string, 'null'], description: 'https (http for localhost)' }, secret: { type: string, minLength: 32, maxLength: 200, description: 'None — the runner makes one and gives it only in this answer' } }, required: [url] } } } }
+      responses: { '200': { description: '{ url, secret? }' }, '400': { description: 'invalid (problems)' }, '403': { description: no-app } }
+  /hooks/{id}:
+    post:
+      summary: (public, 2.9) The webhook of a workflow of a tenant, at an address nobody guesses (wh_…); the hook verify of the workflow checks its signature with the secret in the configuration of the tenant
+      security: []
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, pattern: '^wh_[A-Za-z0-9_-]{20,64}$' } }]
+      requestBody: { content: { '*/*': { schema: { type: string, description: '1 MB at most; verify gets { method, headers, query, body }' } } } }
+      responses: { '202': { description: '{ accepted: true } — verify, select, the runs and apply follow in the background' }, '404': { description: 'an address unknown, or the workflow off' }, '413': { description: too large }, '429': { description: 'busy: WEBHOOKS_PER_MINUTE of the tenant (60)' } }
   /v1/run:
     post:
-      summary: (tenant, run, 2.7) Runs a package switched on for the tenant; synchronously without wait or async (as in 2.7), in the background with them (2.8)
+      summary: '(tenant, run, 2.7) Runs a package switched on for the tenant; synchronously without wait or async (as in 2.7), in the background with them (2.8). 2.9 — kind workflow starts a workflow by hand (its trigger run, or the one in command) with input as the event: 202 { launched: [{ key, runId, agent, command? }], skipped: [{ key, reason: claimed|no-route|unknown-agent|invalid|limit }] }'
       parameters:
         - { $ref: '#/components/parameters/tenant' }
         - { $ref: '#/components/parameters/user' }
         - { name: wait, in: query, schema: { type: integer, minimum: 0, maximum: 600 }, description: '2.8: in the background; the outcome in this answer if it comes within these seconds' }
         - { name: async, in: query, schema: { type: boolean }, description: '2.8: in the background; the answer at once (202)' }
-      requestBody: { content: { application/json: { schema: { type: object, properties: { kind: { enum: [agent, tool] }, name: { type: string, description: '<owner>/<name>' }, command: { type: string, description: 'Of an agent; optional when it has one' }, input: { type: object }, context: { type: object }, options: { type: object, properties: { provider: { type: string }, model: { type: string }, effort: { type: string }, threshold: { type: number }, holdWrites: { type: boolean, description: '2.8, with wait or async only: the writes of its tools wait for a person (default true there)' }, interactive: { type: boolean, description: '2.8, with wait or async only: each write is asked as an event approval-required and waits for approve|reject while the run goes on' }, session: { type: string, pattern: '^[A-Za-z0-9_-]{1,80}$', description: '2.8: the work area of an agent "harness" kept between the runs of this session' } } } }, required: [kind, name, input] } } } }
+      requestBody: { content: { application/json: { schema: { type: object, properties: { kind: { enum: [agent, tool, workflow] }, name: { type: string, description: '<owner>/<name>' }, command: { type: string, description: 'Of an agent; optional when it has one' }, input: { type: object }, context: { type: object }, options: { type: object, properties: { provider: { type: string }, model: { type: string }, effort: { type: string }, threshold: { type: number }, holdWrites: { type: boolean, description: '2.8, with wait or async only: the writes of its tools wait for a person (default true there); false is writes auto' }, writes: { enum: [auto, hold], description: '2.9, instead of holdWrites: auto, the run does not stop for a person — the writes of its tools run at once and stay in writes with approvedBy auto (in the events too); hold (with wait or async only), they wait for a person' }, interactive: { type: boolean, description: '2.8, with wait or async only: each write is asked as an event approval-required and waits for approve|reject while the run goes on' }, session: { type: string, pattern: '^[A-Za-z0-9_-]{1,80}$', description: '2.8: the work area of an agent "harness" kept between the runs of this session' } } } }, required: [kind, name, input] } } } }
       responses:
-        '200': { description: '{ runId, status: ok|below-threshold|no-credit|needs-approval|cancelled|error, output?, error?: timeout|exit|invalid-output|failed|interrupted, problems?, usage?, paidBy?, model?, until?, writes? [{ id, tool, input, status: pending|done|failed|rejected, output?, error?, reason? }] }. A tool runs in a container of its own (no network unless it declares one, its configuration in RUNNER_TOOL_CONFIG, the input on stdin, JSON on stdout); an agent "model" is one answer of the model of the tenant; an agent "harness" (2.8) works in a chat container of Claude Code or opencode with its tools, each run in its own container. With wait, the outcome once final or needs-approval.' }
-        '202': { description: '2.8, with wait or async: { runId, status: queued|running } — follow it with GET /v1/runs/{id} or its events' }
-        '400': { description: 'invalid | no-command | interactive-needs-wait | hold-needs-wait | invalid-session' }
+        '200': { description: '{ runId, status: ok|below-threshold|no-credit|needs-approval|cancelled|error, output?, error?: timeout|exit|invalid-output|failed|interrupted, problems?, usage?, paidBy?, model?, until?, writes? [{ id, tool, input, status: pending|done|failed|rejected, output?, error?, reason?, approvedBy?: auto }] }. A tool runs in a container of its own (no network unless it declares one, its configuration in RUNNER_TOOL_CONFIG, the input on stdin, JSON on stdout); an agent "model" is one answer of the model of the tenant; an agent "harness" (2.8) works in a chat container of Claude Code or opencode with its tools, each run in its own container. With wait, the outcome once final or needs-approval.' }
+        '202': { description: '2.8, with wait or async: { runId, status: queued|running } — follow it with GET /v1/runs/{id} or its events. 2.9, kind workflow: { launched, skipped }' }
+        '400': { description: 'invalid | no-command | interactive-needs-wait | hold-needs-wait | invalid-session | no-trigger (workflow)' }
         '404': { description: no-package }
         '409': { description: 'not-active | broken | needs-config (problems: the fields missing) | tool-not-active (problems: the tools of the agent off) | no-provider | no-model | no-harness' }
+        '502': { description: 'select-failed (workflow: its hook select failed)' }
         '422': { description: 'invalid-input (problems)' }
         '429': { description: 'busy | queue-full (2.8: MAX_QUEUED_PER_TENANT runs waiting)' }
   /v1/runs:
     get:
       summary: (tenant, run, 2.8) The runs in the background of the tenant — of the person, with X-Runner-User — the latest first
-      parameters: [{ name: status, in: query, schema: { type: string } }, { name: since, in: query, schema: { type: string, format: date-time } }, { name: limit, in: query, schema: { type: integer, maximum: 500 }, description: "default 100" }]
-      responses: { '200': { description: '{ runs: [{ runId, tenant, user?, kind, name, command?, status: queued|running|ok|below-threshold|no-credit|needs-approval|cancelled|error, createdAt, startedAt?, endedAt?, result?, session? }] }' } }
+      parameters: [{ name: status, in: query, schema: { type: string } }, { name: since, in: query, schema: { type: string, format: date-time }, description: '2.9: changed since (updatedAt)' }, { name: limit, in: query, schema: { type: integer, maximum: 500 }, description: "default 100" }, { name: origin, in: query, schema: { type: string }, description: '2.9: workflow (the runs of every workflow) or <owner>/<name> (of one)' }]
+      responses: { '200': { description: '{ runs: [{ runId, tenant, user?, kind, name, command?, status: queued|running|ok|below-threshold|no-credit|needs-approval|cancelled|error, createdAt, startedAt?, endedAt?, updatedAt? (2.9), result?, session?, origin? (2.9: { workflow, trigger, object?, step? }) }] }' } }
   /v1/runs/{id}:
     get:
       summary: (tenant, run, 2.8) A run in the background; kept RUN_RETENTION_DAYS (30)

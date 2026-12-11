@@ -9,7 +9,7 @@ import { CLAUDE_CODE_MODELS, CompletionError, OPENCODE_GO_MODELS, offerOf, type 
 import type { TenantDefaults } from './defaults.ts';
 import type { LaunchContext } from './launch.ts';
 import type { RunOutcome, RunUsage, PaidBy } from './outcome.ts';
-import { PACKAGE_KINDS, PackageError, PackageStore, FULL_NAME, type AgentManifest, type PackageKind, type PackageSnapshot, type TenantPackages, type ToolManifest, type ToolRuntime } from './packages.ts';
+import { PACKAGE_KINDS, PackageError, PackageStore, FULL_NAME, type AgentManifest, type PackageKind, type PackageSnapshot, type TenantPackages, type ToolManifest, type ToolRuntime, type WorkflowManifest } from './packages.ts';
 import { validate } from './schema.ts';
 import { writeTar } from './tar.ts';
 import { OPENCODE_GO } from './accounts.ts';
@@ -37,6 +37,8 @@ export type HeldWrite = {
     output?: unknown;
     error?: string;
     reason?: string;
+    /** 2.9: a write of a run that does not stop for a person (`writes: "auto"`): approved by the runner. */
+    approvedBy?: 'auto';
 };
 
 export type RunResult = {
@@ -59,7 +61,7 @@ export type RunProgress =
     | { type: 'step'; id: string; label: string; status: 'running' | 'done' }
     | { type: 'text'; text: string }
     | { type: 'tool-call'; id: string; tool: string; input: Record<string, unknown> }
-    | { type: 'tool-result'; id: string; tool: string; status: 'ok' | 'error' | 'held'; output?: unknown; error?: string }
+    | { type: 'tool-result'; id: string; tool: string; status: 'ok' | 'error' | 'held'; output?: unknown; error?: string; approvedBy?: 'auto' }
     | { type: 'approval-required'; write: HeldWrite };
 
 /** 2.8: how a run is carried out, besides its request. */
@@ -67,6 +69,10 @@ export type RunHooks = {
     progress?: (event: RunProgress) => void;
     /** The writes of its tools wait for a person (a run in the background, or asked so). */
     holdWrites?: boolean;
+    /** 2.9: with `holdWrites`, only the writes of these tools wait (full names); the others run as `auto`. */
+    holdTools?: string[];
+    /** 2.9: the writes that run without a person are kept in the run, approved by the runner (`writes: "auto"`). */
+    recordWrites?: boolean;
     /** A person follows the run and approves each write as it comes (`approval-required`). */
     approve?: (write: HeldWrite) => Promise<{ approved: boolean; input?: Record<string, unknown>; reason?: string }>;
     /** The work area of a session (an agent "harness"): read before, kept after. */
@@ -266,12 +272,14 @@ export class PackageRunner {
      * it on, its input, the tools of an agent. Its files read now.
      */
     prepare(request: RunRequest, scope: RunScope, runId = `run_${randomBytes(9).toString('base64url')}`): PreparedRun {
+        if (request.kind === 'workflow') throw new PackageError('workflow-is-started', 400);
         const view = this.deps.store.view(request.kind, request.name);
         if (!view) throw new PackageError('no-package', 404);
         if (view.status === 'broken') throw new PackageError('broken', 409, view.problem ? [view.problem] : undefined);
         if (!this.deps.tenants.isActive(scope.tenant, request.kind, request.name)) throw new PackageError('not-active', 409);
         const snapshot = this.deps.store.snapshot(request.kind, request.name);
         if (!snapshot) throw new PackageError('no-package', 404);
+        if (snapshot.manifest.kind === 'workflow') throw new PackageError('workflow-is-started', 400);
         if (snapshot.manifest.kind === 'tool') {
             const problems = validate(snapshot.manifest.inputSchema, request.input);
             if (problems.length) throw new PackageError('invalid-input', 422, problems);
@@ -306,6 +314,7 @@ export class PackageRunner {
     async execute(prepared: PreparedRun, scope: RunScope, hooks: RunHooks = {}): Promise<RunResult> {
         const { runId, snapshot, request } = prepared;
         const began = this.now();
+        if (snapshot.manifest.kind === 'workflow') throw new PackageError('workflow-is-started', 400);
         const result = snapshot.manifest.kind === 'tool'
             ? await this.tool(runId, snapshot as PackageSnapshot & { manifest: ToolManifest }, request, scope)
             : snapshot.manifest.execution === 'harness'
@@ -533,7 +542,9 @@ export class PackageRunner {
         if (!tool) return answer({ result: `No tool ${event.name}.`, isError: true });
         hooks.progress?.({ type: 'tool-call', id: event.id, tool: tool.fullName, input: event.input });
         let input = event.input;
-        if (tool.manifest.effect === 'write' && (hooks.holdWrites || hooks.approve)) {
+        const held = hooks.holdWrites && (!hooks.holdTools || hooks.holdTools.includes(tool.fullName));
+        if (tool.manifest.effect === 'write' && !held && !hooks.approve && hooks.recordWrites) writes.push({ id: event.id, tool: tool.fullName, input, status: 'pending', approvedBy: 'auto' });
+        if (tool.manifest.effect === 'write' && (held || hooks.approve)) {
             const write: HeldWrite = { id: event.id, tool: tool.fullName, input, status: 'pending' };
             writes.push(write);
             if (!hooks.approve) {
@@ -551,10 +562,49 @@ export class PackageRunner {
             if (decided.input) input = write.input = decided.input;
         }
         const ran = await this.toolForAgent(tool, input, open.scope, open.request);
-        const held = writes.find((item) => item.id === event.id);
-        if (held) Object.assign(held, ran.status === 'ok' ? { status: 'done', output: ran.output } : { status: 'failed', error: ran.error });
-        hooks.progress?.({ type: 'tool-result', id: event.id, tool: tool.fullName, status: ran.status === 'ok' ? 'ok' : 'error', ...(ran.status === 'ok' ? { output: ran.output } : { error: ran.error }) });
+        const kept = writes.find((item) => item.id === event.id);
+        if (kept) Object.assign(kept, ran.status === 'ok' ? { status: 'done', output: ran.output } : { status: 'failed', error: ran.error });
+        hooks.progress?.({ type: 'tool-result', id: event.id, tool: tool.fullName, status: ran.status === 'ok' ? 'ok' : 'error', ...(ran.status === 'ok' ? { output: ran.output } : { error: ran.error }), ...(kept?.approvedBy ? { approvedBy: kept.approvedBy } : {}) });
         answer(ran.status === 'ok' ? { result: ran.output } : { result: `The tool failed: ${ran.error}${ran.problems?.length ? ` (${ran.problems.join('; ')})` : ''}`, isError: true });
+    }
+
+    /**
+     * 2.9: a hook of a workflow (`verify`, `select`, `apply`), run as a tool is: a container of its own with the files of
+     * the workflow, the network it declares, the configuration of the tenant in RUNNER_TOOL_CONFIG, JSON on stdin and
+     * stdout, its time. It waits for room among the tools of the tenant.
+     */
+    async hook(tenant: string, snapshot: PackageSnapshot & { manifest: WorkflowManifest }, hook: 'verify' | 'select' | 'apply', input: unknown): Promise<{ ok: true; output: Record<string, unknown> } | { ok: false; error: string }> {
+        const { manifest } = snapshot;
+        const command = manifest.hooks[hook];
+        if (!command) return { ok: false, error: 'no-hook' };
+        const began = this.now();
+        while ((this.running.get(tenant) ?? 0) >= this.deps.maxToolsPerTenant) {
+            if (this.now() - began > TOOL_ROOM_WAIT_MS) return { ok: false, error: 'busy' };
+            await sleep(500);
+        }
+        this.running.set(tenant, (this.running.get(tenant) ?? 0) + 1);
+        try {
+            const ran = await this.deps.tools.run({
+                name: `runner-hook-${tenant}-${randomBytes(4).toString('hex')}`,
+                owner: tenant,
+                image: this.deps.images[manifest.runtime],
+                files: writeTar(snapshot.files, 'pkg'),
+                command,
+                env: { RUNNER_TOOL_CONFIG: JSON.stringify(this.deps.tenants.config(tenant, snapshot.record.name)), RUNNER_HOOK: hook },
+                network: manifest.network.length > 0,
+                stdin: Buffer.from(JSON.stringify(input), 'utf8'),
+                timeoutMs: manifest.timeoutSeconds * 1000,
+            });
+            if (ran.timedOut) return { ok: false, error: 'timeout' };
+            if (ran.code !== 0) return { ok: false, error: 'exit' };
+            const output = jsonOf(ran.stdout);
+            if (!output || typeof output !== 'object' || Array.isArray(output)) return { ok: false, error: 'invalid-output' };
+            return { ok: true, output: output as Record<string, unknown> };
+        } finally {
+            const left = (this.running.get(tenant) ?? 1) - 1;
+            if (left > 0) this.running.set(tenant, left);
+            else this.running.delete(tenant);
+        }
     }
 
     /** A tool for an agent: its refusals said to the agent, never thrown; it waits for room among the tools of the tenant. */

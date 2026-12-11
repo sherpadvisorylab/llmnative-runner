@@ -91,7 +91,31 @@ a person: the run ends `needs-approval` with its `writes`, `approveRun` runs the
 the agent is told and answers again; with `options.interactive` each write is asked as it comes. `options.session`
 keeps the work area of an agent between runs (`WORKSPACE_TTL_HOURS`, `deleteSession`). A restart ends the runs
 under way as `error: interrupted`; those waiting for a person stay. Without `wait` or `async` a run stays
-synchronous, as in 2.7: its writes run as they come.
+synchronous, as in 2.7: its writes run as they come. 2.9: `options.writes: "auto"` runs them without stopping for
+a person and keeps them in the run (`approvedBy: "auto"`); `"hold"` holds them (the default in the background).
+
+### Workflows (2.9)
+
+A **workflow** is work in the background that starts by itself: a package (`kind: "workflow"`) with its triggers
+(`webhook`, `schedule` with a cron of 5 fields in the zone of the organization, `run` by hand), its routing (from
+the state of an object to an agent and command), its rules and three **hooks** — `verify` (the signature of a
+webhook), `select` (the objects of an event, each with its key, state, input and, when the source says it, its
+route) and `apply` (the writes on the source from the output of the agent). The hooks are the only code that reads
+and writes the source; each runs as a tool does, in a container of its own with the configuration of the
+organization. The engine is deterministic: no model decides a step.
+
+```
+event → verify → select → route (the source's, or the routing by state) → claim on the object → run of the agent
+(in the background, writes auto) → apply → released
+```
+
+The next step starts from the event the writes make in the source (a label changed on an issue), as a dispatcher
+does; `rules.chain` chains the steps from the handoff of the agent for a source without events (`maxSteps`). An
+organization switches a workflow on with its agents, tools and configuration (`setTenantPackages({ …, workflows })`,
+`409 workflow-incomplete` otherwise); then each webhook has an address nobody guesses (`tenantWorkflow(name)`,
+`rotateWebhook`), its times can change or go off (`setWorkflowSchedules`), and `runWorkflow(name, event)` starts it by
+hand. The app that owns a workflow hears of its runs at its address (`setNotify({ url })`: a POST signed with HMAC,
+tried again) and catches up with `runs({ origin: 'workflow', since })`. Settings: `WEBHOOKS_PER_MINUTE` (60).
 
 ## The package `@llmnative/runner`
 

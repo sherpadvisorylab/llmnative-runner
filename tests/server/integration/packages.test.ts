@@ -121,7 +121,7 @@ describe('packages over HTTP', () => {
         const other = await tenant('other');
         const run = (key: string) => call('POST', '/v1/run', { key, body: { kind: 'tool', name: 'cms/mail', input: { url: 'https://example.com' } } });
         expect((await run(acme)).json).toMatchObject({ error: 'not-active' });
-        expect((await call('PUT', '/v1/tenant/packages', { key: acme, body: { tools: ['cms/mail'] } })).json).toEqual({ agents: [], tools: ['cms/mail'] });
+        expect((await call('PUT', '/v1/tenant/packages', { key: acme, body: { tools: ['cms/mail'] } })).json).toEqual({ agents: [], tools: ['cms/mail'], workflows: [] });
         expect((await run(acme)).json).toMatchObject({ error: 'needs-config', problems: ['password'] });
         const configured = await call('PUT', '/v1/tenant/packages/tool/cms/mail/config', { key: acme, body: { password: 'hunter2' } });
         expect(configured.json).toEqual({ fields: [{ name: 'password', secret: true, required: true, given: true }], missing: [] });
@@ -201,6 +201,6 @@ describe('packages over HTTP', () => {
         expect((await call('GET', '/v1/tenant/packages', { key: made.json.key })).status).toBe(403);
         expect((await call('POST', '/v1/run', { key: made.json.key, body: { kind: 'tool', name: 'cms/x', input: {} } })).status).toBe(403);
         // A platform key names the tenant.
-        expect((await call('GET', '/v1/tenant/packages', { key: cms, headers: { 'x-runner-tenant': 'acme' } })).json).toEqual({ agents: [], tools: [] });
+        expect((await call('GET', '/v1/tenant/packages', { key: cms, headers: { 'x-runner-tenant': 'acme' } })).json).toEqual({ agents: [], tools: [], workflows: [] });
     });
 });

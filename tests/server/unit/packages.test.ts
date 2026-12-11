@@ -43,7 +43,7 @@ describe('manifests', () => {
         expect('problems' in many).toBe(true);
         const instruction = manifestOf('agent', 'classifier', agentFiles().slice(0, 1));
         expect('problems' in instruction && instruction.problems).toEqual(['commands/0.instruction must name a file of the package']);
-        expect(manifestOf('tool', 'x', [file('agentico.json', { kind: 'workflow' })])).toEqual({ problems: ['workflow packages come with phase R3'] });
+        expect(manifestOf('tool', 'x', [file('agentico.json', { kind: 'workflow' })])).toMatchObject({ problems: expect.arrayContaining(['kind must be "tool"']) });
     });
 
     it('the digest is of the files, whatever their order', () => {
@@ -105,7 +105,7 @@ describe('the store', () => {
     it('a tenant switches packages on and configures a tool; secrets are not in the view', () => {
         const { dataDir } = store();
         const tenants = new TenantPackages(dataDir);
-        expect(tenants.setActive('acme', { agents: ['cms/classifier'], tools: ['cms/read_sitemap', 'cms/read_sitemap'] })).toEqual({ agents: ['cms/classifier'], tools: ['cms/read_sitemap'] });
+        expect(tenants.setActive('acme', { agents: ['cms/classifier'], tools: ['cms/read_sitemap', 'cms/read_sitemap'] })).toEqual({ agents: ['cms/classifier'], tools: ['cms/read_sitemap'], workflows: [] });
         expect(tenants.isActive('acme', 'tool', 'cms/read_sitemap')).toBe(true);
         expect(tenants.isActive('other', 'tool', 'cms/read_sitemap')).toBe(false);
         expect(() => tenants.setActive('acme', { tools: ['nope'] })).toThrow();

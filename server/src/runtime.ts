@@ -12,8 +12,9 @@ import { Credit } from './credit.ts';
 import type { RunnerModule } from './modules.ts';
 import { Registry } from './registry.ts';
 import { PackageStore, TenantPackages } from './packages.ts';
-import { PackageRunner, type ToolHost } from './run.ts';
+import { PackageRunner, type RunScope, type ToolHost } from './run.ts';
 import { RunService } from './runs.ts';
+import { Workflows } from './workflows.ts';
 
 // Everything the runner holds while it runs: its tenants and keys (registry), the accounts of every scope, and for
 // each tenant its chats, answers and credit. One object, created by main.ts (or by a test with fakes).
@@ -34,6 +35,11 @@ export type RuntimeDeps = {
     updater?: Updater;
     /** 2.7: the containers of the tools of the packages; none: tools do not run (agents "model" do). */
     tools?: ToolHost;
+    /** 2.9: the clock of the schedules of the workflows (off in the tests, which call `tick`). */
+    workflowClock?: boolean;
+    /** 2.9: how the notifications to the apps are sent (a fake in the tests), and their waits between tries. */
+    fetch?: typeof fetch;
+    notifyBackoffMs?: number[];
     now?: () => number;
 };
 
@@ -60,6 +66,8 @@ export class Runtime {
     readonly runs: PackageRunner;
     /** 2.8: the runs in the background, their queue and their events. */
     readonly background: RunService;
+    /** 2.9: the workflows: their triggers, their engine, what their apps hear. */
+    readonly workflows: Workflows;
     readonly deps: RuntimeDeps;
     private readonly tenants = new Map<string, TenantRuntime>();
     private readonly adminToken: string;
@@ -94,6 +102,30 @@ export class Runtime {
             workspaceTtlHours: deps.config.workspaceTtlHours,
             ...(deps.now ? { now: deps.now } : {}),
         });
+        this.workflows = new Workflows({
+            dataDir: dir,
+            store: this.packages,
+            tenants: this.tenantPackages,
+            runner: this.runs,
+            runs: this.background,
+            scopeOf: (tenant, workflow) => this.runScope(tenant, { key: `workflow:${workflow}`, label: { app: workflow.split('/')[0]! } }),
+            tenantIds: () => this.registry.tenants().map((tenant) => tenant.id),
+            ...(deps.config.publicUrl ? { publicUrl: deps.config.publicUrl } : {}),
+            webhooksPerMinute: deps.config.webhooksPerMinute,
+            log: deps.log,
+            ...(deps.fetch ? { fetch: deps.fetch } : {}),
+            ...(deps.notifyBackoffMs ? { notifyBackoffMs: deps.notifyBackoffMs } : {}),
+            ...(deps.now ? { now: deps.now } : {}),
+        });
+        this.workflows.start({ clock: deps.workflowClock !== false });
+    }
+
+    /** 2.9: what a run of a package works with, for a tenant (its accounts, no person) and who asked it. */
+    runScope(tenant: string, who: RunScope['who']): RunScope | undefined {
+        const runtime = this.tenant(tenant);
+        if (!runtime) return undefined;
+        const scope = { tenant, ...(who.user ? { user: who.user } : {}) };
+        return { tenant, completions: runtime.completions, chats: runtime.chats, keys: this.accounts.keysFor(scope), exhausted: runtime.credit.exhausted, defaults: this.defaults.of(tenant), who };
     }
 
     get config() {
@@ -146,6 +178,7 @@ export class Runtime {
         await this.tenants.get(id)?.chats.closeAll();
         this.tenants.delete(id);
         this.accounts.forget(id);
+        this.workflows.forgetTenant(id);
         return this.registry.removeTenant(id);
     }
 
@@ -182,6 +215,7 @@ export class Runtime {
     }
 
     async stop() {
+        this.workflows.stop();
         for (const tenant of this.tenants.values()) await tenant.chats.closeAll();
     }
 }

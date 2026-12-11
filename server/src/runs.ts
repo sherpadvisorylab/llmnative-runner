@@ -11,6 +11,9 @@ import type { HeldWrite, PackageRunner, PreparedRun, RunHooks, RunProgress, RunR
 
 export type RunState = 'queued' | 'running' | RunResult['status'];
 
+/** 2.9: where a run of a workflow comes from: the workflow, its trigger, the object it works on, its step. */
+export type RunOrigin = { workflow: string; trigger: string; object?: string; step?: number };
+
 /** A run as `GET /v1/runs/<id>` gives it. */
 export type RunRecord = {
     runId: string;
@@ -27,14 +30,25 @@ export type RunRecord = {
     /** The outcome, once there is one (as `POST /v1/run` gives it). */
     result?: RunResult;
     session?: string;
+    /** 2.9: a run of a workflow. */
+    origin?: RunOrigin;
+    /** 2.9: when its status last changed (`since` reads it). */
+    updatedAt?: string;
 };
 
 export type RunEvent = { seq: number; at: string } & (RunProgress | { type: 'status'; status: RunState; result?: RunResult });
 
 /** What a run is asked with, besides its request. */
 export type RunOptions = {
-    /** Its writes wait for a person (always so for a run in the background). */
+    /** Its writes wait for a person (so by default for a run in the background); 2.9: `writes` says it instead. */
     holdWrites?: boolean;
+    /**
+     * 2.9: `auto`, it does not stop for a person: the writes of its tools run at once and stay in the run, approved by
+     * the runner; `hold`, they wait for a person (`needs-approval`), all or those of `holdTools`.
+     */
+    writes?: 'auto' | 'hold';
+    holdTools?: string[];
+    origin?: RunOrigin;
     /** A person follows it and approves each write as it comes. */
     interactive?: boolean;
     /** The work area kept between its runs (an agent "harness"). */
@@ -89,6 +103,8 @@ export class RunService {
     private readonly waiters = new Map<string, Set<() => void>>();
     private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
     private readonly pumping = new Set<string>();
+    /** 2.9: who is told when a run changes status (the workflows, for theirs). */
+    private readonly watchers = new Set<(record: RunRecord) => void>();
 
     constructor(deps: RunsDeps) {
         this.deps = deps;
@@ -160,9 +176,17 @@ export class RunService {
             ...(status === 'running' && !live.record.startedAt ? { startedAt: at } : {}),
             ...(FINAL.has(status) ? { endedAt: at } : {}),
             ...(result ? { result } : {}),
+            updatedAt: at,
         };
         this.save(live.record);
         this.emit(live.record, { type: 'status', status, ...(result ? { result } : {}) });
+        for (const watcher of this.watchers) {
+            try {
+                watcher(live.record);
+            } catch (error) {
+                this.deps.log('run watcher failed', { run: live.record.runId, error: (error as Error).message });
+            }
+        }
         if (FINAL.has(status) || status === 'needs-approval') {
             for (const wake of this.waiters.get(live.record.runId) ?? []) wake();
             this.waiters.delete(live.record.runId);
@@ -186,7 +210,9 @@ export class RunService {
             runId: prepared.runId, tenant: scope.tenant, ...(scope.who.user ? { user: scope.who.user } : {}),
             kind: request.kind, name: request.name, ...(request.command ? { command: request.command } : {}),
             status: 'queued', createdAt: new Date(this.now()).toISOString(), ...(options.session ? { session: options.session } : {}),
+            ...(options.origin ? { origin: options.origin } : {}),
         };
+        record.updatedAt = record.createdAt;
         const live: Live = { record, prepared, scope, options, cancelled: false, approvals: new Map() };
         this.live.set(record.runId, live);
         this.save(record);
@@ -278,9 +304,13 @@ export class RunService {
     private hooks(live: Live): RunHooks {
         const { tenant } = live.record;
         const session = live.options.session;
+        // 2.9: `writes` first; without it, `holdWrites: false` is `auto` and a run in the background holds by default.
+        const mode = live.options.writes ?? (live.options.holdWrites === false ? 'auto' : 'hold');
         return {
             progress: (event) => this.emit(live.record, event),
-            holdWrites: live.options.holdWrites !== false,
+            holdWrites: mode === 'hold',
+            ...(mode === 'hold' && live.options.holdTools ? { holdTools: live.options.holdTools } : {}),
+            recordWrites: true,
             ...(live.options.interactive ? {
                 approve: (write: HeldWrite) => new Promise((resolve) => {
                     const timer = setTimeout(() => {
@@ -326,7 +356,7 @@ export class RunService {
     }
 
     /** The runs of a tenant, the latest first. */
-    list(tenant: string, filter: { user?: string; status?: string; since?: string; limit?: number } = {}): RunRecord[] {
+    list(tenant: string, filter: { user?: string; status?: string; since?: string; limit?: number; origin?: string } = {}): RunRecord[] {
         const dir = this.dir(tenant);
         if (!existsSync(dir)) return [];
         const since = filter.since ? Date.parse(filter.since) : NaN;
@@ -336,7 +366,9 @@ export class RunService {
             .filter((record): record is RunRecord => !!record
                 && (filter.user === undefined || record.user === filter.user)
                 && (!filter.status || record.status === filter.status)
-                && (Number.isNaN(since) || Date.parse(record.createdAt) >= since))
+                && (Number.isNaN(since) || Date.parse(record.updatedAt ?? record.createdAt) >= since)
+                // 2.9: `workflow`, the runs of every workflow; `<owner>/<name>`, those of one.
+                && (!filter.origin || (filter.origin === 'workflow' ? !!record.origin : record.origin?.workflow === filter.origin)))
             .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
             .slice(0, Math.min(Math.max(filter.limit ?? 100, 1), 500));
     }
@@ -425,6 +457,12 @@ export class RunService {
             () => this.finished(holder, { runId, status: 'error', error: 'failed', ...(record.result?.writes ? { writes: record.result.writes } : {}) }),
         );
         return this.get(tenant, runId)!;
+    }
+
+    /** 2.9: tells `watcher` each time a run changes status; the function that stops it. */
+    watch(watcher: (record: RunRecord) => void): () => void {
+        this.watchers.add(watcher);
+        return () => this.watchers.delete(watcher);
     }
 
     /** Takes away the work area of a session. */

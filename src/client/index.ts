@@ -81,7 +81,7 @@ export type RunnerPairingRequestView = { code: string; name: string; app?: strin
 export type RunnerHealth = { ok: boolean; version: string; chats: number; answering: number; completions: number; maxChats: number; tools?: number };
 
 // ── Packages (2.7) ─────────────────────────────────────────────────────────────────────────────────────────
-export type RunnerPackageKind = 'agent' | 'tool';
+export type RunnerPackageKind = 'agent' | 'tool' | 'workflow';
 export type RunnerPackageConfigField = { name: string; label?: string; secret: boolean; required: boolean };
 export type RunnerToolManifest = {
     kind: 'tool'; name: string; version: string; description: string; runtime: 'node24' | 'python3'; command: string[];
@@ -94,19 +94,58 @@ export type RunnerAgentManifest = {
     commands: Array<{ name: string; summary: string; instruction: string; inputSchema: Record<string, unknown>; outputSchema: Record<string, unknown> }>;
     tools: string[];
 };
+/** 2.9: what starts a workflow. */
+export type RunnerWorkflowTrigger =
+    | { id: string; type: 'webhook' }
+    | { id: string; type: 'schedule'; cron: string; timezone?: string }
+    | { id: string; type: 'run' };
+/** 2.9: a workflow: hooks (`verify`, `select`, `apply`) in containers, triggers, routing, rules. */
+export type RunnerWorkflowManifest = {
+    kind: 'workflow'; name: string; version: string; label: string; description: string; runtime: 'node24' | 'python3';
+    hooks: { verify?: string[]; select: string[]; apply?: string[] }; network: string[]; config: RunnerPackageConfigField[]; timeoutSeconds: number;
+    triggers: RunnerWorkflowTrigger[];
+    routing: Array<{ state: string; agent: string; command?: string }>;
+    handoff?: { to: string; status?: string };
+    rules: { claimMinutes: number; maxObjects: number; onError?: string; chain: boolean; maxSteps: number; holdWrites: boolean | string[]; approveApply: boolean };
+    agents: string[]; tools: string[];
+};
 /** A package of the catalog: `name` is `<owner>/<name>`. */
 export type RunnerPackage = {
     kind: RunnerPackageKind; name: string; owner: string; version: string; digest: string; size: number; registeredAt: string;
-    status: 'ready' | 'broken'; problem?: string; manifest: RunnerToolManifest | RunnerAgentManifest;
+    status: 'ready' | 'broken'; problem?: string; manifest: RunnerToolManifest | RunnerAgentManifest | RunnerWorkflowManifest;
 };
-export type RunnerActivePackages = { agents: string[]; tools: string[] };
+/** `workflows` from 2.9 (the runner gives it always; a list without it switches every workflow off). */
+export type RunnerActivePackages = { agents: string[]; tools: string[]; workflows?: string[] };
+/** 2.9: a workflow for the tenant: whether it is on, the address of its webhooks, its times, an `apply` waiting. */
+export type RunnerWorkflowTriggerView = { id: string; type: RunnerWorkflowTrigger['type']; url?: string; path?: string; cron?: string; default?: string; timezone?: string; enabled: boolean };
+export type RunnerWorkflowView = {
+    name: string; version: string; label: string; active: boolean; triggers: RunnerWorkflowTriggerView[]; config: RunnerToolConfigView;
+    pendingApplies: Array<{ runId: string; key: string; agent: string }>;
+};
+/** 2.9: what a run of a workflow started: a run for each object, or why not. */
+export type RunnerWorkflowLaunch = {
+    launched: Array<{ key: string; runId: string; agent: string; command?: string }>;
+    skipped: Array<{ key: string; reason: 'claimed' | 'no-route' | 'unknown-agent' | 'invalid' | 'limit' }>;
+};
+/** 2.9: where a run of a workflow comes from. */
+export type RunnerRunOrigin = { workflow: string; trigger: string; object?: string; step?: number };
+/** 2.9: what the app hears at its address (a POST, `x-runner-signature: sha256=<HMAC of "<x-runner-timestamp>.<body>">`). */
+export type RunnerNotification = {
+    type: 'run'; event: 'started' | 'needs-approval' | 'apply-approval' | 'finished'; tenant: string; runId: string;
+    status: RunnerRunRecord['status']; origin: RunnerRunOrigin; at: string; result?: RunnerRun;
+};
 export type RunnerToolConfigView = { fields: Array<RunnerPackageConfigField & { given: boolean }>; missing: string[] };
 export type RunnerRunRequest = {
-    kind: RunnerPackageKind; name: string; command?: string; input: Record<string, unknown>; context?: RunnerLaunchContext;
+    kind: Exclude<RunnerPackageKind, 'workflow'>; name: string; command?: string; input: Record<string, unknown>; context?: RunnerLaunchContext;
     options?: {
         provider?: string; model?: string; effort?: string; threshold?: number;
         /** 2.8: the writes of its tools wait for a person (with `wait` or `async` only; there, so by default unless `false`). */
         holdWrites?: boolean;
+        /**
+         * 2.9, instead of `holdWrites`: `auto`, the run does not stop for a person (its writes run at once and stay in
+         * `writes` with `approvedBy: "auto"`); `hold`, they wait for a person (with `wait` or `async` only).
+         */
+        writes?: 'auto' | 'hold';
         /** 2.8: a person follows the run and approves each write as it comes (with `wait` or `async` only). */
         interactive?: boolean;
         /** 2.8: the work area of an agent "harness" kept between the runs of this session. */
@@ -114,7 +153,7 @@ export type RunnerRunRequest = {
     };
 };
 /** 2.8: a write a tool of an agent proposed, held for a person. */
-export type RunnerHeldWrite = { id: string; tool: string; input: Record<string, unknown>; status: 'pending' | 'done' | 'failed' | 'rejected'; output?: unknown; error?: string; reason?: string };
+export type RunnerHeldWrite = { id: string; tool: string; input: Record<string, unknown>; status: 'pending' | 'done' | 'failed' | 'rejected'; output?: unknown; error?: string; reason?: string; approvedBy?: 'auto' };
 export type RunnerRunStatus = 'ok' | 'below-threshold' | 'no-credit' | 'needs-approval' | 'cancelled' | 'error';
 export type RunnerRun = {
     runId: string; status: RunnerRunStatus; output?: unknown; error?: string; problems?: string[];
@@ -126,6 +165,8 @@ export type RunnerRun = {
 export type RunnerRunRecord = {
     runId: string; tenant: string; user?: string; kind: RunnerPackageKind; name: string; command?: string;
     status: 'queued' | 'running' | RunnerRunStatus; createdAt: string; startedAt?: string; endedAt?: string; result?: RunnerRun; session?: string;
+    /** 2.9: a run of a workflow; when its status last changed. */
+    origin?: RunnerRunOrigin; updatedAt?: string;
 };
 /** 2.8: what a run in the background says as it goes. */
 export type RunnerRunEvent = { seq: number; at: string } & (
@@ -133,7 +174,7 @@ export type RunnerRunEvent = { seq: number; at: string } & (
     | { type: 'step'; id: string; label: string; status: 'running' | 'done' }
     | { type: 'text'; text: string }
     | { type: 'tool-call'; id: string; tool: string; input: Record<string, unknown> }
-    | { type: 'tool-result'; id: string; tool: string; status: 'ok' | 'error' | 'held'; output?: unknown; error?: string }
+    | { type: 'tool-result'; id: string; tool: string; status: 'ok' | 'error' | 'held'; output?: unknown; error?: string; approvedBy?: 'auto' }
     | { type: 'approval-required'; write: RunnerHeldWrite }
 );
 
@@ -419,18 +460,82 @@ export class RunnerClient {
         return this.request('PUT', `/v1/tenant/packages/tool/${encodeURIComponent(owner)}/${encodeURIComponent(tool)}/config`, values);
     }
 
+    // ── Workflows (2.9) ─────────────────────────────────────────────────────────────────────────────────────
+    private workflowPath(name: string, more = '') {
+        const [owner, workflow] = name.split('/');
+        return `/v1/tenant/workflows/${encodeURIComponent(owner)}/${encodeURIComponent(workflow)}${more}`;
+    }
+
+    /** 2.9: the workflows of the catalog for the tenant: on or off, their triggers (needs `packages:tenant`). */
+    async tenantWorkflows(): Promise<RunnerWorkflowView[]> {
+        return (await this.request<{ workflows: RunnerWorkflowView[] }>('GET', '/v1/tenant/workflows')).workflows;
+    }
+
+    /** 2.9: a workflow for the tenant: the address of its webhooks (`url`), its times, an `apply` waiting. */
+    tenantWorkflow(name: string): Promise<RunnerWorkflowView> {
+        return this.request('GET', this.workflowPath(name));
+    }
+
+    /** 2.9: which values of a workflow the tenant gave (the secret of its webhook, the access to its source); never the values. */
+    workflowConfig(name: string): Promise<RunnerToolConfigView> {
+        const [owner, workflow] = name.split('/');
+        return this.request('GET', `/v1/tenant/packages/workflow/${encodeURIComponent(owner)}/${encodeURIComponent(workflow)}/config`);
+    }
+
+    setWorkflowConfig(name: string, values: Record<string, string | null>): Promise<RunnerToolConfigView> {
+        const [owner, workflow] = name.split('/');
+        return this.request('PUT', `/v1/tenant/packages/workflow/${encodeURIComponent(owner)}/${encodeURIComponent(workflow)}/config`, values);
+    }
+
+    /** 2.9: the times of a workflow for the tenant. */
+    async workflowSchedules(name: string): Promise<RunnerWorkflowTriggerView[]> {
+        return (await this.request<{ schedules: RunnerWorkflowTriggerView[] }>('GET', this.workflowPath(name, '/schedules'))).schedules;
+    }
+
+    /** 2.9: a schedule gets an expression of its own, `false` (off) or `null` (the manifest's again); `timezone` for all. */
+    async setWorkflowSchedules(name: string, set: { timezone?: string | null; schedules?: Record<string, string | false | null> }): Promise<RunnerWorkflowTriggerView[]> {
+        return (await this.request<{ schedules: RunnerWorkflowTriggerView[] }>('PUT', this.workflowPath(name, '/schedules'), set)).schedules;
+    }
+
+    /** 2.9: a new address for a webhook of a workflow; the old one answers 404 from now. */
+    rotateWebhook(name: string, trigger: string): Promise<RunnerWorkflowView> {
+        return this.request('POST', this.workflowPath(name, `/webhooks/${encodeURIComponent(trigger)}/rotate`));
+    }
+
+    /** 2.9: an `apply` waiting for a person (`rules.approveApply`): it runs, or the object is left as it is. */
+    decideApply(name: string, runId: string, approved: boolean, reason?: string): Promise<RunnerWorkflowView> {
+        return this.request('POST', this.workflowPath(name, `/applies/${encodeURIComponent(runId)}/${approved ? 'approve' : 'reject'}`), reason ? { reason } : {});
+    }
+
+    /** 2.9: starts a workflow by hand with an event (its trigger `run`, or the one named): a run for each object. */
+    runWorkflow(name: string, event: Record<string, unknown>, trigger?: string): Promise<RunnerWorkflowLaunch> {
+        return this.request('POST', '/v1/run', { kind: 'workflow', name, input: event, ...(trigger ? { command: trigger } : {}) });
+    }
+
+    /** 2.9: where the app of the platform key hears of the runs of its workflows. */
+    notify(): Promise<{ url: string | null }> {
+        return this.request('GET', '/v1/platform/notify');
+    }
+
+    /** 2.9: sets it (`url: null` takes it away); without `secret` the runner makes one and gives it only now. */
+    setNotify(set: { url: string | null; secret?: string }): Promise<{ url: string | null; secret?: string }> {
+        return this.request('PUT', '/v1/platform/notify', set);
+    }
+
     /**
      * Runs a package switched on for the tenant (needs `run`). Without `how`, synchronously (as in 2.7). 2.8: with
      * `wait` (seconds, up to 600) or `async`, in the background: the outcome if it is there in time (or the run waits
      * for a person), else `{ runId, status }` to follow with `getRun` or `runEvents`.
      */
+    run(request: RunnerRunRequest): Promise<RunnerRun>;
+    run(request: RunnerRunRequest, how: { wait?: number; async?: boolean }): Promise<RunnerRun | { runId: string; status: 'queued' | 'running' }>;
     run(request: RunnerRunRequest, how: { wait?: number; async?: boolean } = {}): Promise<RunnerRun | { runId: string; status: 'queued' | 'running' }> {
         const query = how.wait !== undefined ? `?wait=${Math.max(0, Math.round(how.wait))}` : how.async ? '?async=true' : '';
         return this.request('POST', `/v1/run${query}`, request);
     }
 
-    /** 2.8: the runs in the background of the tenant (or of the person), the latest first. */
-    async runs(filter: { status?: RunnerRunRecord['status']; since?: string; limit?: number } = {}): Promise<RunnerRunRecord[]> {
+    /** 2.8: the runs in the background of the tenant (or of the person), the latest first. 2.9: `origin` (`workflow`, or one). */
+    async runs(filter: { status?: RunnerRunRecord['status']; since?: string; limit?: number; origin?: string } = {}): Promise<RunnerRunRecord[]> {
         const query = new URLSearchParams(Object.entries(filter).filter(([, value]) => value !== undefined).map(([name, value]) => [name, String(value)])).toString();
         return (await this.request<{ runs: RunnerRunRecord[] }>('GET', `/v1/runs${query ? `?${query}` : ''}`)).runs;
     }

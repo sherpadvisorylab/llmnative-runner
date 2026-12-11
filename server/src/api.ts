@@ -11,9 +11,10 @@ import { CLAUDE_CODE, accountKey } from './providers.ts';
 import { PERMISSIONS, PROJECT_ID, RegistryError, type KeyRecord, type Permission } from './registry.ts';
 import { migrateTenants } from './migrate.ts';
 import { sendWebResponse, toWebRequest } from './modules.ts';
-import { PACKAGE_KINDS, PACKAGE_MAX_BYTES, PackageError, type PackageKind, type ToolManifest } from './packages.ts';
+import { PACKAGE_KINDS, PACKAGE_MAX_BYTES, PackageError, type ConfigField, type PackageKind } from './packages.ts';
 import { runRequestOf, type RunScope } from './run.ts';
 import { RunError, RunService, type RunEvent } from './runs.ts';
+import { WEBHOOK_ID, WEBHOOK_MAX_BODY, WorkflowError } from './workflows.ts';
 import type { Runtime } from './runtime.ts';
 
 // The HTTP side of the runner: API v1 (JSON, `Authorization: Bearer <key>`) and the console.
@@ -37,10 +38,15 @@ import type { Runtime } from './runtime.ts';
 //   /v1/accounts…                                        (tenant) accounts of the person, or of the tenant
 //   GET  /v1/models                                      (tenant) what can run now for the person
 //   GET  /v1/packages                                    (any key) 2.7: the packages of every app, with their manifest
-//   PUT|DELETE /v1/packages/<agent|tool>/<name>          (platform of an app) register (a tar in gzip), replace, take away
+//   PUT|DELETE /v1/packages/<agent|tool|workflow>/<name> (platform of an app) register (a tar in gzip), replace, take away
 //   DELETE /v1/packages                                  (platform of an app) every package of the app (it disconnects)
 //   GET|PUT /v1/tenant/packages                          (tenant, packages:tenant) the packages switched on for the tenant
-//   GET|PUT /v1/tenant/packages/tool/<owner>/<name>/config  (tenant, packages:tenant) the configuration of a tool
+//   GET|PUT /v1/tenant/packages/<tool|workflow>/<owner>/<name>/config  (tenant, packages:tenant) its configuration
+//   GET  /v1/tenant/workflows[/<owner>/<name>]           (tenant, packages:tenant) 2.9: the workflows, their triggers
+//   GET|PUT /v1/tenant/workflows/<owner>/<name>/schedules  (tenant, packages:tenant) 2.9: its times and their zone
+//   POST /v1/tenant/workflows/<o>/<n>/webhooks/<trigger>/rotate  (tenant, packages:tenant) 2.9: a new address
+//   POST /v1/tenant/workflows/<o>/<n>/applies/<run>/approve|reject  (tenant, run) 2.9: an `apply` waiting for a person
+//   GET|PUT /v1/platform/notify                          (platform of an app) 2.9: where it hears of the runs of its workflows
 //   POST /v1/run                                         (tenant, run) runs a package switched on, synchronously; 2.8: with
 //                                                        `?wait=<s>` or `?async=true` in the background → 202 { runId, status }
 //   GET  /v1/runs, GET /v1/runs/<id>                     (tenant, run) 2.8: the runs of the tenant, one run
@@ -53,6 +59,7 @@ import type { Runtime } from './runtime.ts';
 //   GET  /console/…                                      the console (admin token)
 //   ANY  /v1/modules/<name>/…                            a module of the image, for one tenant (modules.ts)
 //   ANY  /hooks/<name>/…                                 a public route of a module (a webhook)
+//   POST /hooks/wh_<id>                                  2.9: the webhook of a workflow of a tenant (202; `verify` checks it)
 // The tenant of a project key is its own; a platform key (or the admin token) names one with `X-Runner-Tenant`.
 // A tenant is an organization (2.0). A platform key of an app sees the tenants it made and those granted to it;
 // asking to make one that is there, made by another app, answers 409 `needs-grant` and leaves a request for the admin.
@@ -268,6 +275,17 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 }
             }
         }
+        // 2.9: where the app hears of the runs of its workflows (a POST signed with HMAC).
+        if (what === 'notify' && !id) {
+            const app = caller.kind === 'platform' ? caller.key.app : undefined;
+            if (!app) throw new HttpError(403, 'no-app');
+            if (request.method === 'GET') return send(response, 200, runtime.workflows.notifyOf(app));
+            if (request.method === 'PUT') {
+                const set = runtime.workflows.setNotify(app, await json(request));
+                log('notify set', { app, on: set.url !== null, by: keyName(caller) });
+                return send(response, 200, set);
+            }
+        }
         if (what === 'keys') {
             // A platform key of an app (or of a project, before 2.0) sees only the platform keys of it; one without, all of them.
             const app = caller.kind === 'platform' ? caller.key.app : undefined;
@@ -424,6 +442,7 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 ...(scope.user ? { user: scope.user } : {}),
                 ...(url.searchParams.get('status') ? { status: url.searchParams.get('status')! } : {}),
                 ...(url.searchParams.get('since') ? { since: url.searchParams.get('since')! } : {}),
+                ...(url.searchParams.get('origin') ? { origin: url.searchParams.get('origin')! } : {}),
                 ...(limit > 0 ? { limit } : {}),
             }) });
         }
@@ -515,22 +534,62 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
         if (!parts.length) {
             if (request.method === 'GET') return send(response, 200, runtime.tenantPackages.active(scope.tenant));
             if (request.method === 'PUT') {
-                const active = runtime.tenantPackages.setActive(scope.tenant, await json(request));
-                log('packages switched on', { tenant: scope.tenant, agents: active.agents.length, tools: active.tools.length, by: keyName(caller) });
+                const body = await json(request);
+                const previous = runtime.tenantPackages.active(scope.tenant);
+                const active = runtime.tenantPackages.setActive(scope.tenant, body);
+                // 2.9: a workflow switches on only with its agents, tools and configuration.
+                const problems = runtime.workflows.problems(scope.tenant, active);
+                if (problems.length) {
+                    runtime.tenantPackages.setActive(scope.tenant, previous);
+                    throw new HttpError(409, 'workflow-incomplete', { problems });
+                }
+                runtime.workflows.activated(scope.tenant);
+                log('packages switched on', { tenant: scope.tenant, agents: active.agents.length, tools: active.tools.length, workflows: active.workflows.length, by: keyName(caller) });
                 return send(response, 200, active);
             }
         }
         const [kind, owner, name, what] = parts;
-        if (kind === 'tool' && owner && name && what === 'config' && parts.length === 4) {
+        if ((kind === 'tool' || kind === 'workflow') && owner && name && what === 'config' && parts.length === 4) {
             const fullName = `${owner}/${name}`;
-            const view = runtime.packages.view('tool', fullName);
+            const view = runtime.packages.view(kind, fullName);
             if (!view) throw new HttpError(404, 'no-package');
-            const fields = (view.manifest as ToolManifest).config ?? [];
+            const fields = ((view.manifest as { config?: ConfigField[] }).config) ?? [];
             if (request.method === 'PUT') {
                 runtime.tenantPackages.setConfig(scope.tenant, fullName, fields, await json(request));
-                log('tool configured', { tenant: scope.tenant, package: fullName, by: keyName(caller) });
+                log(kind === 'tool' ? 'tool configured' : 'workflow configured', { tenant: scope.tenant, package: fullName, by: keyName(caller) });
             } else if (request.method !== 'GET') throw new HttpError(404, 'not found');
             return send(response, 200, runtime.tenantPackages.configView(scope.tenant, fullName, fields));
+        }
+        throw new HttpError(404, 'not found');
+    }
+
+    // 2.9: the workflows of a tenant: their triggers (the address of a webhook, the times), an `apply` waiting.
+    async function tenantWorkflows(request: IncomingMessage, response: ServerResponse, caller: Caller, parts: string[]) {
+        const scope = scopeOf(request, caller);
+        const [owner, name, what, id, action] = parts;
+        if (!owner && request.method === 'GET') {
+            need(caller, 'packages:tenant');
+            return send(response, 200, { workflows: runtime.workflows.list(scope.tenant) });
+        }
+        if (!owner || !name) throw new HttpError(404, 'not found');
+        const workflow = `${owner}/${name}`;
+        if (!what && request.method === 'GET') {
+            need(caller, 'packages:tenant');
+            return send(response, 200, runtime.workflows.view(scope.tenant, workflow));
+        }
+        if (what === 'schedules' && !id) {
+            need(caller, 'packages:tenant');
+            if (request.method === 'GET') return send(response, 200, { schedules: runtime.workflows.schedules(scope.tenant, workflow) });
+            if (request.method === 'PUT') return send(response, 200, { schedules: runtime.workflows.setSchedules(scope.tenant, workflow, await json(request)) });
+        }
+        if (what === 'webhooks' && id && action === 'rotate' && parts.length === 5 && request.method === 'POST') {
+            need(caller, 'packages:tenant');
+            return send(response, 200, runtime.workflows.rotate(scope.tenant, workflow, id));
+        }
+        if (what === 'applies' && id && (action === 'approve' || action === 'reject') && parts.length === 5 && request.method === 'POST') {
+            need(caller, 'run');
+            const body = await json(request);
+            return send(response, 200, await runtime.workflows.decideApply(scope.tenant, workflow, id, action === 'approve', typeof body.reason === 'string' ? body.reason : undefined));
         }
         throw new HttpError(404, 'not found');
     }
@@ -579,6 +638,22 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 return response.end();
             }
             if (request.method === 'GET' && path.startsWith('/console/')) return consoleFile(response, path);
+            // 2.9: the webhook of a workflow: an address nobody guesses, then `verify` checks the signature.
+            if (path.startsWith('/hooks/wh_')) {
+                const id = path.slice('/hooks/'.length);
+                if (!WEBHOOK_ID.test(id) || request.method !== 'POST') throw new HttpError(404, 'not found');
+                if (Number(request.headers['content-length'] ?? 0) > WEBHOOK_MAX_BODY) {
+                    // Said before reading it: what was sent is let go.
+                    response.writeHead(413, { 'content-type': 'application/json', connection: 'close' });
+                    response.end(JSON.stringify({ error: 'too large' }));
+                    request.resume();
+                    return;
+                }
+                const body = await readBytes(request, WEBHOOK_MAX_BODY);
+                const headers = Object.fromEntries(Object.entries(request.headers).filter(([key]) => key !== 'authorization' && key !== 'cookie').map(([key, value]) => [key, Array.isArray(value) ? value.join(', ') : String(value ?? '')]));
+                const status = runtime.workflows.webhook(id, { method: request.method, headers, query: Object.fromEntries(url.searchParams), body: body.toString('utf8') });
+                return send(response, status, status === 202 ? { accepted: true } : { error: status === 429 ? 'busy' : 'not found' });
+            }
             // A public route of a module (a webhook of GitHub): the module checks its own signature.
             if (path.startsWith('/hooks/')) {
                 const [, , name, ...tail] = path.split('/');
@@ -682,7 +757,7 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 return send(response, 200, {
                     version: runtime.config.version,
                     harnesses: ['claude-code', 'opencode'],
-                    capabilities: { complete: true, chats: true, tools: !!runtime.deps.toolsBase, files: true, packages: true, runs: true, harnessAgents: !!runtime.deps.toolsBase },
+                    capabilities: { complete: true, chats: true, tools: !!runtime.deps.toolsBase, files: true, packages: true, runs: true, harnessAgents: !!runtime.deps.toolsBase, workflows: true },
                     modules: runtime.modules.map((module) => module.name),
                     permissions: caller.kind === 'project' ? caller.key.permissions : [...PERMISSIONS],
                     ...(caller.kind === 'project' ? { tenant: caller.key.tenant } : {}),
@@ -729,6 +804,7 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
             if (area === 'chats') return await chats(request, response, caller, rest);
             if (area === 'packages') return await packages(request, response, caller, rest);
             if (area === 'tenant' && rest[0] === 'packages') return await tenantPackages(request, response, caller, rest.slice(1));
+            if (area === 'tenant' && rest[0] === 'workflows') return await tenantWorkflows(request, response, caller, rest.slice(1));
             if (area === 'run' && !rest.length && request.method === 'POST') {
                 const scope = scopeOf(request, caller);
                 need(caller, 'run');
@@ -736,7 +812,11 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 const asked = runRequestOf(body);
                 const context = contextOf(body.context);
                 if (!asked || context === null) throw new HttpError(400, 'invalid');
+                // 2.9: a workflow started by hand: its input is the event, its command the trigger `run`.
+                if (asked.kind === 'workflow') return send(response, 202, await runtime.workflows.run(scope.tenant, asked.name, asked.command, asked.input));
                 const given = (body.options && typeof body.options === 'object' ? body.options : {}) as Record<string, unknown>;
+                const writes = given.writes === 'auto' || given.writes === 'hold' ? given.writes : undefined;
+                if (given.writes !== undefined && !writes) throw new HttpError(400, 'invalid');
                 const session = given.session === undefined ? undefined : String(given.session);
                 const run = { ...asked, ...(context ? { context } : {}) };
                 const runScope = runScopeOf(scope, caller, request);
@@ -745,13 +825,14 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 // need a run kept by the runner, to be approved later: `wait` or `async`.
                 if (wait === null && url.searchParams.get('async') !== 'true') {
                     if (given.interactive === true) throw new HttpError(400, 'interactive-needs-wait');
-                    if (given.holdWrites === true) throw new HttpError(400, 'hold-needs-wait');
-                    return send(response, 200, await runtime.runs.run(run, runScope));
+                    if (given.holdWrites === true || writes === 'hold') throw new HttpError(400, 'hold-needs-wait');
+                    return send(response, 200, await runtime.runs.run(run, runScope, writes === 'auto' ? { recordWrites: true } : {}));
                 }
                 // 2.8: in the background, waited for at most `wait` seconds.
                 const seconds = Math.min(Math.max(Number(wait ?? 0) || 0, 0), 600);
                 const record = runtime.background.submit(run, runScope, {
                     ...(given.holdWrites === false ? { holdWrites: false } : {}),
+                    ...(writes ? { writes } : {}),
                     ...(given.interactive === true ? { interactive: true } : {}),
                     ...(session !== undefined ? { session } : {}),
                 });
@@ -770,6 +851,7 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
             if (error instanceof HttpError) return send(response, error.status, { error: error.message, ...error.extra });
             if (error instanceof PackageError) return send(response, error.status, { error: error.message, ...(error.problems ? { problems: error.problems } : {}) });
             if (error instanceof RunError) return send(response, error.status, { error: error.message });
+            if (error instanceof WorkflowError) return send(response, error.status, { error: error.message, ...(error.problems ? { problems: error.problems } : {}) });
             if (error instanceof RegistryError || error instanceof ChatError) return send(response, error.status, { error: error.message });
             if (error instanceof CompletionError) return send(response, error.status, { error: error.message, ...(error.until ? { until: error.until } : {}) });
             log('request failed', { error: (error as Error).message });

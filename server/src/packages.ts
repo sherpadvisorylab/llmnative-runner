@@ -15,10 +15,11 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, w
 import { dirname, join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { writeJson } from './accounts.ts';
+import { isTimeZone, parseCron } from './cron.ts';
 import { isObjectSchema, type Schema } from './schema.ts';
 import { readTar, TarError, type TarFile } from './tar.ts';
 
-export const PACKAGE_KINDS = ['agent', 'tool'] as const;
+export const PACKAGE_KINDS = ['agent', 'tool', 'workflow'] as const;
 export type PackageKind = (typeof PACKAGE_KINDS)[number];
 /** The name of a package, unique for its owner. */
 export const PACKAGE_NAME = /^[a-z][a-z0-9_-]{0,62}$/;
@@ -63,7 +64,53 @@ export type AgentManifest = {
     tools: string[];
 };
 
-export type Manifest = ToolManifest | AgentManifest;
+/** 2.9: what starts a workflow: a request on its address, a time of the tenant, a run asked. */
+export type WorkflowTrigger =
+    | { id: string; type: 'webhook' }
+    | { id: string; type: 'schedule'; cron: string; timezone?: string }
+    | { id: string; type: 'run' };
+
+/** 2.9: the agent and command for an object in a state (the first whose `state` the object has). */
+export type WorkflowRoute = { state: string; agent: string; command?: string };
+
+export type WorkflowRules = {
+    /** How long a claim on an object lasts at most, minutes. */
+    claimMinutes: number;
+    /** Objects launched for one event at most (the others wait for the next). */
+    maxObjects: number;
+    /** The state `apply` gives an object whose run failed or was interrupted. */
+    onError?: string;
+    /** A source without events: the next step starts from the handoff of the agent, up to `maxSteps`. */
+    chain: boolean;
+    maxSteps: number;
+    /** The writes of the tools of its agents wait for a person: all, or those of the tools named. */
+    holdWrites: boolean | string[];
+    /** `apply` waits for a person. */
+    approveApply: boolean;
+};
+
+export type WorkflowManifest = {
+    kind: 'workflow';
+    name: string;
+    version: string;
+    label: string;
+    description: string;
+    /** The runtime of its hooks, which run as tools do: a container each, the network declared, the config of the tenant. */
+    runtime: ToolRuntime;
+    hooks: { verify?: string[]; select: string[]; apply?: string[] };
+    network: string[];
+    config: ConfigField[];
+    timeoutSeconds: number;
+    triggers: WorkflowTrigger[];
+    routing: WorkflowRoute[];
+    /** The fields of the output of an agent that say the next agent and the state of the object. */
+    handoff?: { to: string; status?: string };
+    rules: WorkflowRules;
+    agents: string[];
+    tools: string[];
+};
+
+export type Manifest = ToolManifest | AgentManifest | WorkflowManifest;
 
 export type PackageRecord = {
     kind: PackageKind;
@@ -108,6 +155,111 @@ export function digestOf(files: TarFile[]): string {
     return `sha256:${createHash('sha256').update(lines.join('')).digest('hex')}`;
 }
 
+/** What runs in a container (a tool, the hooks of a workflow): its network, its configuration, its time. */
+function containerOf(given: Record<string, unknown>, problems: string[]): { config: ConfigField[]; timeout: number } {
+    if (given.network !== undefined && (!Array.isArray(given.network) || given.network.length > 50 || !given.network.every((item) => str(item, 1, 253)))) problems.push('network must be a list of hosts');
+    const config: ConfigField[] = [];
+    if (given.config !== undefined) {
+        if (!Array.isArray(given.config) || given.config.length > 30) problems.push('config must be a list of 30 fields at most');
+        else for (const field of given.config) {
+            if (!object(field) || typeof field.name !== 'string' || !CONFIG_NAME.test(field.name)) problems.push('a field of config needs a name (letters, digits, _)');
+            else if (config.some((item) => item.name === field.name)) problems.push(`config has ${field.name} twice`);
+            else config.push({ name: field.name, ...(str(field.label, 1, 120) ? { label: String(field.label) } : {}), secret: field.secret === true, required: field.required !== false });
+        }
+    }
+    const timeout = given.timeoutSeconds ?? 60;
+    if (!Number.isInteger(timeout) || (timeout as number) < 1 || (timeout as number) > 300) problems.push('timeoutSeconds must be from 1 to 300');
+    return { config, timeout: timeout as number };
+}
+
+const words = (value: unknown) => Array.isArray(value) && value.length > 0 && value.length <= 20 && value.every((part) => str(part, 1, 500));
+const TRIGGER_ID = /^[a-z][a-z0-9_-]{0,39}$/;
+const packageRef = (value: unknown) => typeof value === 'string' && (PACKAGE_NAME.test(value) || FULL_NAME.test(value));
+const whole = (value: unknown, min: number, max: number, fallback: number, where: string, problems: string[]) => {
+    const given = value ?? fallback;
+    if (!Number.isInteger(given) || (given as number) < min || (given as number) > max) problems.push(`${where} must be from ${min} to ${max}`);
+    return given as number;
+};
+
+/** 2.9: the manifest of a workflow, checked (its label already). */
+function workflowOf(name: string, given: Record<string, unknown>, problems: string[]): { manifest: Manifest } | { problems: string[] } {
+    if (!(TOOL_RUNTIMES as readonly unknown[]).includes(given.runtime)) problems.push(`runtime must be one of ${TOOL_RUNTIMES.join(', ')}`);
+    const hooks = object(given.hooks) ? given.hooks : {};
+    if (!object(given.hooks)) problems.push('hooks must be an object');
+    if (!words(hooks.select)) problems.push('hooks.select must be a command (a list of 1 to 20 words)');
+    for (const hook of ['verify', 'apply'] as const) if (hooks[hook] !== undefined && !words(hooks[hook])) problems.push(`hooks.${hook} must be a command (a list of 1 to 20 words)`);
+    for (const hook of Object.keys(hooks)) if (!['verify', 'select', 'apply'].includes(hook)) problems.push(`hooks.${hook}: only verify, select and apply`);
+    const { config, timeout } = containerOf(given, problems);
+    const agents = given.agents;
+    if (!Array.isArray(agents) || !agents.length || agents.length > 20 || !agents.every(packageRef)) problems.push('agents must be a list of 1 to 20 names of agents');
+    const tools = given.tools ?? [];
+    if (!Array.isArray(tools) || tools.length > 20 || !tools.every(packageRef)) problems.push('tools must be a list of names of tools (20 at most)');
+    const named = Array.isArray(agents) ? agents.map(String) : [];
+    const knows = (agent: unknown) => typeof agent === 'string' && named.some((item) => item === agent || item.endsWith(`/${agent}`) || agent.endsWith(`/${item}`));
+    const triggers: WorkflowTrigger[] = [];
+    if (!Array.isArray(given.triggers) || !given.triggers.length || given.triggers.length > 10) problems.push('triggers must be a list of 1 to 10 triggers');
+    else for (const [index, trigger] of given.triggers.entries()) {
+        const where = `triggers/${index}`;
+        if (!object(trigger) || typeof trigger.id !== 'string' || !TRIGGER_ID.test(trigger.id)) {
+            problems.push(`${where}.id must be a name (a-z, 0-9, _ -)`);
+            continue;
+        }
+        if (triggers.some((item) => item.id === trigger.id)) problems.push(`${where}.id is there twice`);
+        if (trigger.type === 'webhook') {
+            if (!hooks.verify) problems.push(`${where}: a webhook needs hooks.verify`);
+            triggers.push({ id: trigger.id, type: 'webhook' });
+        } else if (trigger.type === 'schedule') {
+            if (typeof trigger.cron !== 'string' || !parseCron(trigger.cron)) problems.push(`${where}.cron must be an expression of 5 fields`);
+            if (trigger.timezone !== undefined && (typeof trigger.timezone !== 'string' || !isTimeZone(trigger.timezone))) problems.push(`${where}.timezone must be a time zone (Europe/Rome)`);
+            triggers.push({ id: trigger.id, type: 'schedule', cron: String(trigger.cron), ...(typeof trigger.timezone === 'string' ? { timezone: trigger.timezone } : {}) });
+        } else if (trigger.type === 'run') triggers.push({ id: trigger.id, type: 'run' });
+        else problems.push(`${where}.type must be webhook, schedule or run`);
+    }
+    const routing: WorkflowRoute[] = [];
+    if (given.routing !== undefined && (!Array.isArray(given.routing) || given.routing.length > 50)) problems.push('routing must be a list of 50 routes at most');
+    else for (const [index, route] of ((given.routing as unknown[] | undefined) ?? []).entries()) {
+        const where = `routing/${index}`;
+        if (!object(route) || !str(route.state, 1, 200)) problems.push(`${where}.state is required`);
+        else if (!knows(route.agent)) problems.push(`${where}.agent must be one of agents`);
+        else if (route.command !== undefined && (typeof route.command !== 'string' || !COMMAND_NAME.test(route.command))) problems.push(`${where}.command must be a name`);
+        else routing.push({ state: String(route.state), agent: String(route.agent), ...(typeof route.command === 'string' ? { command: route.command } : {}) });
+    }
+    let handoff: WorkflowManifest['handoff'];
+    if (given.handoff !== undefined) {
+        const value = given.handoff;
+        if (!object(value) || !str(value.to, 1, 100) || (value.status !== undefined && !str(value.status, 1, 100))) problems.push('handoff must be { to, status }: fields of the output');
+        else handoff = { to: String(value.to), ...(typeof value.status === 'string' ? { status: value.status } : {}) };
+    }
+    const rules = object(given.rules) ? given.rules : {};
+    if (given.rules !== undefined && !object(given.rules)) problems.push('rules must be an object');
+    const holdWrites = rules.holdWrites ?? false;
+    if (typeof holdWrites !== 'boolean' && (!Array.isArray(holdWrites) || !holdWrites.every(packageRef))) problems.push('rules.holdWrites must be true, false or a list of tools');
+    if (rules.onError !== undefined && !str(rules.onError, 1, 200)) problems.push('rules.onError must be a state');
+    const chain = rules.chain === true;
+    if (chain && !handoff) problems.push('rules.chain needs handoff');
+    const checkedRules: WorkflowRules = {
+        claimMinutes: whole(rules.claimMinutes, 1, 1440, 60, 'rules.claimMinutes', problems),
+        maxObjects: whole(rules.maxObjects, 1, 100, 20, 'rules.maxObjects', problems),
+        ...(typeof rules.onError === 'string' ? { onError: rules.onError } : {}),
+        chain,
+        maxSteps: whole(rules.maxSteps, 1, 50, 10, 'rules.maxSteps', problems),
+        holdWrites: Array.isArray(holdWrites) ? holdWrites.map(String) : holdWrites === true,
+        approveApply: rules.approveApply === true,
+    };
+    if (problems.length) return { problems };
+    const commandOf = (value: unknown) => (value as string[]).map(String);
+    return {
+        manifest: {
+            kind: 'workflow', name, version: String(given.version), label: String(given.label), description: String(given.description),
+            runtime: given.runtime as ToolRuntime,
+            hooks: { select: commandOf(hooks.select), ...(hooks.verify ? { verify: commandOf(hooks.verify) } : {}), ...(hooks.apply ? { apply: commandOf(hooks.apply) } : {}) },
+            network: ((given.network as string[] | undefined) ?? []).map(String), config, timeoutSeconds: timeout,
+            triggers, routing, ...(handoff ? { handoff } : {}), rules: checkedRules,
+            agents: named, tools: (tools as string[]).map(String),
+        },
+    };
+}
+
 /** The manifest of a package, checked against its files: the manifest, or what is wrong with it. */
 export function manifestOf(kind: PackageKind, name: string, files: TarFile[]): { manifest: Manifest } | { problems: string[] } {
     const problems: string[] = [];
@@ -121,7 +273,6 @@ export function manifestOf(kind: PackageKind, name: string, files: TarFile[]): {
     } catch {
         return { problems: [`${MANIFEST} is not JSON`] };
     }
-    if (given.kind === 'workflow') return { problems: ['workflow packages come with phase R3'] };
     if (given.kind !== kind) problems.push(`kind must be "${kind}"`);
     if (given.name !== name) problems.push(`name must be "${name}", as in the address`);
     if (typeof given.version !== 'string' || !SEMVER.test(given.version)) problems.push('version must be a version (1.2.3)');
@@ -135,18 +286,7 @@ export function manifestOf(kind: PackageKind, name: string, files: TarFile[]): {
         schema(given.inputSchema, 'inputSchema');
         schema(given.outputSchema, 'outputSchema');
         if (given.effect !== 'read' && given.effect !== 'write') problems.push('effect must be "read" or "write"');
-        if (given.network !== undefined && (!Array.isArray(given.network) || given.network.length > 50 || !given.network.every((item) => str(item, 1, 253)))) problems.push('network must be a list of hosts');
-        const config: ConfigField[] = [];
-        if (given.config !== undefined) {
-            if (!Array.isArray(given.config) || given.config.length > 30) problems.push('config must be a list of 30 fields at most');
-            else for (const field of given.config) {
-                if (!object(field) || typeof field.name !== 'string' || !CONFIG_NAME.test(field.name)) problems.push('a field of config needs a name (letters, digits, _)');
-                else if (config.some((item) => item.name === field.name)) problems.push(`config has ${field.name} twice`);
-                else config.push({ name: field.name, ...(str(field.label, 1, 120) ? { label: String(field.label) } : {}), secret: field.secret === true, required: field.required !== false });
-            }
-        }
-        const timeout = given.timeoutSeconds ?? 60;
-        if (!Number.isInteger(timeout) || (timeout as number) < 1 || (timeout as number) > 300) problems.push('timeoutSeconds must be from 1 to 300');
+        const { config, timeout } = containerOf(given, problems);
         if (problems.length) return { problems };
         return {
             manifest: {
@@ -154,11 +294,12 @@ export function manifestOf(kind: PackageKind, name: string, files: TarFile[]): {
                 runtime: given.runtime as ToolRuntime, command: (given.command as string[]).map(String),
                 inputSchema: given.inputSchema as Schema, outputSchema: given.outputSchema as Schema,
                 effect: given.effect as 'read' | 'write', network: ((given.network as string[] | undefined) ?? []).map(String),
-                config, timeoutSeconds: timeout as number,
+                config, timeoutSeconds: timeout,
             },
         };
     }
     if (!str(given.label, 1, 120)) problems.push('label is required (120 characters at most)');
+    if (kind === 'workflow') return workflowOf(name, given, problems);
     if (given.execution !== 'model' && given.execution !== 'harness') problems.push('execution must be "model" or "harness"');
     const defaults = given.defaults ?? {};
     if (!object(defaults)) problems.push('defaults must be an object');
@@ -208,7 +349,7 @@ export function manifestOf(kind: PackageKind, name: string, files: TarFile[]): {
 /** A package as a run takes it: its manifest and its files, read once when the run starts. */
 export type PackageSnapshot = { record: StoredPackage; manifest: Manifest; files: TarFile[] };
 
-const folderOf = (kind: PackageKind) => (kind === 'agent' ? 'agents' : 'tools');
+const folderOf = (kind: PackageKind) => (kind === 'agent' ? 'agents' : kind === 'workflow' ? 'workflows' : 'tools');
 
 function readFolder(root: string, base = ''): TarFile[] {
     const files: TarFile[] = [];
@@ -329,6 +470,12 @@ export class PackageStore {
             const { manifest } = record;
             if (!existsSync(join(this.dir(record.kind, record.name), MANIFEST))) return { ...record, status: 'broken' as const, problem: 'files missing' };
             const missing = manifest.kind === 'agent' ? manifest.tools.map((tool) => PackageStore.toolName(record.owner, tool)).filter((tool) => !this.record('tool', tool)) : [];
+            if (manifest.kind === 'workflow') {
+                const agents = manifest.agents.map((agent) => PackageStore.toolName(record.owner, agent)).filter((agent) => !this.record('agent', agent));
+                const tools = manifest.tools.map((tool) => PackageStore.toolName(record.owner, tool)).filter((tool) => !this.record('tool', tool));
+                const problem = [agents.length ? `agents missing: ${agents.join(', ')}` : '', tools.length ? `tools missing: ${tools.join(', ')}` : ''].filter(Boolean).join('; ');
+                return { ...record, ...(problem ? { status: 'broken' as const, problem } : { status: 'ready' as const }) };
+            }
             return { ...record, ...(missing.length ? { status: 'broken' as const, problem: `tools missing: ${missing.join(', ')}` } : { status: 'ready' as const }) };
         });
     }
@@ -349,7 +496,7 @@ export class PackageStore {
     }
 }
 
-export type ActivePackages = { agents: string[]; tools: string[] };
+export type ActivePackages = { agents: string[]; tools: string[]; workflows: string[] };
 
 /** What a tenant has switched on, and the configuration of its tools. */
 export class TenantPackages {
@@ -372,9 +519,9 @@ export class TenantPackages {
         try {
             const file = this.file(tenant);
             const read = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) as Partial<ActivePackages> : {};
-            return { agents: read.agents ?? [], tools: read.tools ?? [] };
+            return { agents: read.agents ?? [], tools: read.tools ?? [], workflows: read.workflows ?? [] };
         } catch {
-            return { agents: [], tools: [] };
+            return { agents: [], tools: [], workflows: [] };
         }
     }
 
@@ -386,7 +533,7 @@ export class TenantPackages {
             if (!Array.isArray(items) || items.length > 2000 || !items.every((item) => typeof item === 'string' && FULL_NAME.test(item))) throw new PackageError('invalid', 400);
             return [...new Set(items as string[])].sort();
         };
-        const active = { agents: list(value.agents), tools: list(value.tools) };
+        const active = { agents: list(value.agents), tools: list(value.tools), workflows: list(value.workflows) };
         mkdirSync(dirname(this.file(tenant)), { recursive: true });
         writeJson(this.file(tenant), active);
         return active;
@@ -394,10 +541,10 @@ export class TenantPackages {
 
     isActive(tenant: string, kind: PackageKind, fullName: string): boolean {
         const active = this.active(tenant);
-        return (kind === 'agent' ? active.agents : active.tools).includes(fullName);
+        return (kind === 'agent' ? active.agents : kind === 'workflow' ? active.workflows : active.tools).includes(fullName);
     }
 
-    /** The values of a tool for the tenant: for its run only, never in an answer. */
+    /** The values of a tool (2.9: or of a workflow) for the tenant: for its run only, never in an answer. */
     config(tenant: string, fullName: string): Record<string, string> {
         try {
             const file = this.configFile(tenant, fullName);

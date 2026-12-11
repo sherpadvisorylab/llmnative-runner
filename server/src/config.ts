@@ -36,6 +36,8 @@ export interface RunnerConfig {
     maxQueuedPerTenant: number;
     runRetentionDays: number;
     workspaceTtlHours: number;
+    /** 2.9: requests on the webhooks of the workflows of a tenant, per minute. */
+    webhooksPerMinute: number;
 }
 
 export class ConfigError extends Error {}
@@ -72,5 +74,6 @@ export function readConfig(env: Vars = process.env): RunnerConfig {
         maxQueuedPerTenant: positive(env, 'MAX_QUEUED_PER_TENANT', 50),
         runRetentionDays: positive(env, 'RUN_RETENTION_DAYS', 30),
         workspaceTtlHours: positive(env, 'WORKSPACE_TTL_HOURS', 72),
+        webhooksPerMinute: positive(env, 'WEBHOOKS_PER_MINUTE', 60),
     };
 }

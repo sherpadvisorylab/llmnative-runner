@@ -68,6 +68,31 @@ describe('forwardToRunner', () => {
         ]);
     });
 
+    it('2.9: workflows of the tenant, their times, their addresses, a run by hand; where the app hears; run() typed by its form', async () => {
+        const fetch = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => json(200, { workflows: [], schedules: [], launched: [], skipped: [], url: null }));
+        const client = new RunnerClient({ url: 'https://runner.test', key: 'rk_x', tenant: 'acme', fetch });
+        await client.tenantWorkflows();
+        await client.tenantWorkflow('cms/issues');
+        await client.workflowSchedules('cms/issues');
+        await client.setWorkflowSchedules('cms/issues', { timezone: 'Europe/Rome', schedules: { nightly: false } });
+        await client.rotateWebhook('cms/issues', 'github');
+        await client.decideApply('cms/issues', 'run_abcdef', true);
+        await client.setWorkflowConfig('cms/issues', { WEBHOOK_SECRET: 'x' });
+        await client.runWorkflow('cms/issues', { issue: 12 });
+        await client.runs({ origin: 'workflow', since: '2026-12-01T00:00:00.000Z' });
+        await client.setNotify({ url: 'https://cms.example.com/runner' });
+        expect(fetch.mock.calls.map((call) => `${(call as unknown as [string, { method?: string }])[1].method ?? 'GET'} ${(call as unknown as [string])[0].replace('https://runner.test', '')}`)).toEqual([
+            'GET /v1/tenant/workflows', 'GET /v1/tenant/workflows/cms/issues', 'GET /v1/tenant/workflows/cms/issues/schedules', 'PUT /v1/tenant/workflows/cms/issues/schedules',
+            'POST /v1/tenant/workflows/cms/issues/webhooks/github/rotate', 'POST /v1/tenant/workflows/cms/issues/applies/run_abcdef/approve',
+            'PUT /v1/tenant/packages/workflow/cms/issues/config', 'POST /v1/run', 'GET /v1/runs?origin=workflow&since=2026-12-01T00%3A00%3A00.000Z', 'PUT /v1/platform/notify',
+        ]);
+        expect(JSON.parse(String(fetch.mock.calls[7]![1]!.body))).toEqual({ kind: 'workflow', name: 'cms/issues', input: { issue: 12 } });
+        // Without `how`, a run is its outcome: its status is there, typed.
+        const sync = new RunnerClient({ url: 'https://runner.test', fetch: async () => json(200, { runId: 'run_x', status: 'ok' }) });
+        const outcome = await sync.run({ kind: 'agent', name: 'cms/writer', input: {}, options: { writes: 'auto' } });
+        expect(outcome.status).toBe('ok');
+    });
+
     it('forwards the routes of a person with the key and the person of the host, whatever the browser sent', async () => {
         const fetch = vi.fn(async () => json(200, { ok: true }));
         const request = new Request('https://cms.test/api/runner/v1/complete?x=1', {
