@@ -79,7 +79,30 @@ export type RunHooks = {
     workspace?: { load(): Buffer | null; save(tar: Buffer): void };
     /** Set when the run is cancelled: what is running stops. */
     cancelled?: () => boolean;
+    /** 2.10: the container of an agent "harness" prepared by its workflow (`prepare`): never kept, never said. */
+    prepared?: PreparedContainer;
 };
+
+/**
+ * 2.10: what `prepare` of a workflow gives the container of its agent: a repository cloned in the work area (its token
+ * read from `tokenEnv` by a credential helper, never in a URL, `.git/config` or a log) and variables in its
+ * environment; the values of those in `secret` are masked in all the run says.
+ */
+export type PreparedContainer = {
+    repository?: { url: string; ref?: string; tokenEnv?: string; username?: string };
+    env: Record<string, string>;
+    secret: string[];
+};
+
+/** Every value of `secrets` in a value of the run (an event, its result) replaced by `***`. */
+export function maskSecrets<T>(value: T, secrets: string[]): T {
+    const given = secrets.filter((secret) => secret.length >= 4).sort((a, b) => b.length - a.length);
+    if (!given.length || value === undefined) return value;
+    let text = JSON.stringify(value);
+    // As each one is written in JSON: a secret with a quote or a backslash is found as it is escaped.
+    for (const secret of given) text = text.split(JSON.stringify(secret).slice(1, -1)).join('***');
+    return JSON.parse(text) as T;
+}
 
 /** A container of a tool: started with its files, its input on stdin, its output from stdout, then removed. */
 export type ToolSpec = {
@@ -190,6 +213,15 @@ const TOOL_ROOM_WAIT_MS = 5 * 60_000;
 /** The instructions every agent "harness" gets after those of its command. */
 const HARNESS_RULES = [
     'Work with the tools of the MCP server "tools" when you need them; you have no other way to reach anything outside.',
+    'A tool that changes something outside may be held for a person to approve: then go on as if it will be done.',
+    'When you are done, end with one JSON object only, nothing after it. It must be valid for this JSON Schema:',
+].join('\n');
+/** 2.10: the instructions of an agent whose container its workflow prepared: its own commands, its variables. */
+const PREPARED_RULES = (repository: boolean) => [
+    repository
+        ? 'You work in the repository cloned in your working folder, with your own commands (git, the commands of the project) and the tools of the MCP server "tools".'
+        : 'You work in your working folder with your own commands and the tools of the MCP server "tools".',
+    'The variables of your environment give you the access you need: never print them, write them in a file or send them anywhere but where they are meant for.',
     'A tool that changes something outside may be held for a person to approve: then go on as if it will be done.',
     'When you are done, end with one JSON object only, nothing after it. It must be valid for this JSON Schema:',
 ].join('\n');
@@ -464,8 +496,9 @@ export class PackageRunner {
             tools.set(harnessToolName(fullName), { fullName, manifest: toolSnapshot.manifest, snapshot: toolSnapshot as PackageSnapshot & { manifest: ToolManifest } });
         }
         const chatId = randomBytes(4).toString('hex');
+        const prepared = hooks.prepared;
         try {
-            await chats.start(chatId, scope.who.user, [...tools].map(([name, tool]) => ({ name, description: tool.manifest.description, inputSchema: tool.manifest.inputSchema })), scope.who.label ?? {}, { files: true });
+            await chats.start(chatId, scope.who.user, [...tools].map(([name, tool]) => ({ name, description: tool.manifest.description, inputSchema: tool.manifest.inputSchema })), scope.who.label ?? {}, { files: true, ...(prepared ? { prepared: { env: prepared.env, secret: prepared.secret } } : {}) });
         } catch (error) {
             if (error instanceof ChatError && error.status === 429) throw new PackageError('busy', 429);
             throw error;
@@ -477,22 +510,36 @@ export class PackageRunner {
             ...(threshold !== undefined ? { threshold } : {}),
             ...(hooks.workspace ? { workspace: hooks.workspace } : {}),
         };
-        // The work area of the session, then the skills of the package where Claude Code looks for them.
+        // The work area of the session (2.10: or the repository its workflow gave, which is then its work area), then the
+        // skills of the package where Claude Code looks for them.
         const container = chats.containerOf(chatId);
+        if (prepared?.repository) {
+            delete open.workspace;
+            const { workspace: _kept, ...rest } = hooks;
+            hooks = rest;
+            if (!(await chats.clone(chatId, prepared.repository))) {
+                await this.close(runId, open);
+                return { runId, status: 'error', error: 'clone-failed' };
+            }
+        }
         const workspace = hooks.workspace?.load();
         if (container && workspace && chats.host.copyIn) await chats.host.copyIn(container, CHAT_WORK_DIR, workspace).catch(() => undefined);
         const skills = snapshot.files.filter((file) => file.path.startsWith('skills/'));
         if (container && skills.length && chats.host.copyIn) await chats.host.copyIn(container, `${CHAT_WORK_DIR}/.claude`, writeTar(skills)).catch(() => undefined);
         const instruction = snapshot.files.find((file) => file.path === command.instruction)?.data.toString('utf8') ?? '';
-        const system = [instruction.trim(), HARNESS_RULES, JSON.stringify(command.outputSchema)].join('\n\n');
+        const system = [instruction.trim(), prepared ? PREPARED_RULES(!!prepared.repository) : HARNESS_RULES, JSON.stringify(command.outputSchema)].join('\n\n');
         const text = `The input, as JSON:\n\n${JSON.stringify(request.input, null, 2)}`;
         const writes: HeldWrite[] = [];
+        const secrets = chats.secretsOf(chatId);
         const result = await this.turn(runId, open, text, system, hooks, writes);
-        return this.settle(runId, open, result, writes, hooks);
+        return maskSecrets(await this.settle(runId, open, result, writes, hooks), secrets);
     }
 
     /** One message to the harness of a run; its output as it ended. */
-    private async turn(runId: string, open: OpenHarness, text: string, system: string | undefined, hooks: RunHooks, writes: HeldWrite[]): Promise<RunResult> {
+    private async turn(runId: string, open: OpenHarness, text: string, system: string | undefined, given: RunHooks, writes: HeldWrite[]): Promise<RunResult> {
+        // 2.10: the secrets of a container prepared by its workflow out of every event.
+        const secrets = open.chats.secretsOf(open.chatId);
+        const hooks: RunHooks = secrets.length && given.progress ? { ...given, progress: ((progress) => (event: RunProgress) => progress(maskSecrets(event, secrets)))(given.progress) } : given;
         let last = '';
         let outcome: RunOutcome | undefined;
         let failure: string | undefined;
@@ -573,7 +620,7 @@ export class PackageRunner {
      * the workflow, the network it declares, the configuration of the tenant in RUNNER_TOOL_CONFIG, JSON on stdin and
      * stdout, its time. It waits for room among the tools of the tenant.
      */
-    async hook(tenant: string, snapshot: PackageSnapshot & { manifest: WorkflowManifest }, hook: 'verify' | 'select' | 'apply', input: unknown): Promise<{ ok: true; output: Record<string, unknown> } | { ok: false; error: string }> {
+    async hook(tenant: string, snapshot: PackageSnapshot & { manifest: WorkflowManifest }, hook: 'verify' | 'select' | 'apply' | 'prepare', input: unknown): Promise<{ ok: true; output: Record<string, unknown> } | { ok: false; error: string }> {
         const { manifest } = snapshot;
         const command = manifest.hooks[hook];
         if (!command) return { ok: false, error: 'no-hook' };
@@ -686,9 +733,10 @@ export class PackageRunner {
         const report = writes.map((write) => `- ${write.tool}: ${write.status}${write.reason ? ` (${write.reason})` : ''}${write.output !== undefined ? ` → ${JSON.stringify(write.output)}` : ''}${write.error ? ` (${write.error})` : ''}`).join('\n');
         const message = `What became of the actions held for a person:\n${report}\n\nGive your final answer again: one JSON object only, valid for the same schema.`;
         const more: HeldWrite[] = [];
+        const secrets = open.chats.secretsOf(open.chatId);
         const result = await this.turn(runId, open, message, undefined, { ...hooks, holdWrites: true }, more);
         const settled = await this.settle(runId, open, result, more, { ...hooks, ...(open.workspace ? { workspace: open.workspace } : {}) });
-        return { ...settled, writes: [...writes, ...more] };
+        return maskSecrets({ ...settled, writes: [...writes, ...more] }, secrets);
     }
 
     /** 2.8: a run waiting for a person, cancelled or forgotten: its harness closed. */

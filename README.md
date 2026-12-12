@@ -117,6 +117,25 @@ organization switches a workflow on with its agents, tools and configuration (`s
 hand. The app that owns a workflow hears of its runs at its address (`setNotify({ url })`: a POST signed with HMAC,
 tried again) and catches up with `runs({ origin: 'workflow', since })`. Settings: `WEBHOOKS_PER_MINUTE` (60).
 
+**2.10: agents that work like a developer.** A fourth hook, `prepare`, runs just before the agent of an object and
+gives its container a repository and variables:
+
+```json
+{ "repository": { "url": "https://github.com/acme/shop.git", "ref": "main", "tokenEnv": "GITHUB_TOKEN" },
+  "env": { "GITHUB_TOKEN": "…", "GITHUB_REPOSITORY": "acme/shop" }, "secret": ["GITHUB_TOKEN"] }
+```
+
+The runner clones the repository in the work area of the agent (the token read from its variable by a credential
+helper: never in the address, `.git/config` or a log), puts the variables in its environment, and lets the agent use
+its own commands (git, the tests, the command line of the project). This is a **declared exception** to "no secret in
+the harness": the token is in the container of the agent, with the permissions the workflow gives it and its expiry.
+What `prepare` answers is never kept; the values in `secret` are masked in the events, the result and `apply`. A
+`prepare` that fails launches no run, and `apply` gets `onError`. Only the agents of a workflow with `prepare` get
+this: chats and runs asked by an app stay as they were. Three rules come with it: `maxPerGroup` (objects of one
+`group` of `select` at once: one open pull request per repository), `failuresToError` (failed runs in a row before
+`onError`; under it the object is released and tried again at the next event) and `runMinutes` (the longest run). An
+object may also give `options: { model, effort }` for its run.
+
 ## The package `@llmnative/runner`
 
 | Entry | For | What |

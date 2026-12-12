@@ -102,11 +102,16 @@ export type RunnerWorkflowTrigger =
 /** 2.9: a workflow: hooks (`verify`, `select`, `apply`) in containers, triggers, routing, rules. */
 export type RunnerWorkflowManifest = {
     kind: 'workflow'; name: string; version: string; label: string; description: string; runtime: 'node24' | 'python3';
-    hooks: { verify?: string[]; select: string[]; apply?: string[] }; network: string[]; config: RunnerPackageConfigField[]; timeoutSeconds: number;
+    /** 2.10: `prepare` gives the container of the agent a repository and variables. */
+    hooks: { verify?: string[]; select: string[]; apply?: string[]; prepare?: string[] }; network: string[]; config: RunnerPackageConfigField[]; timeoutSeconds: number;
     triggers: RunnerWorkflowTrigger[];
     routing: Array<{ state: string; agent: string; command?: string }>;
     handoff?: { to: string; status?: string };
-    rules: { claimMinutes: number; maxObjects: number; onError?: string; chain: boolean; maxSteps: number; holdWrites: boolean | string[]; approveApply: boolean };
+    rules: {
+        claimMinutes: number; maxObjects: number; onError?: string; chain: boolean; maxSteps: number; holdWrites: boolean | string[]; approveApply: boolean;
+        /** 2.10: runs at once per group of objects; failed runs in a row before `onError`; the longest run, minutes. */
+        maxPerGroup?: number; failuresToError?: number; runMinutes?: number;
+    };
     agents: string[]; tools: string[];
 };
 /** A package of the catalog: `name` is `<owner>/<name>`. */
@@ -125,7 +130,8 @@ export type RunnerWorkflowView = {
 /** 2.9: what a run of a workflow started: a run for each object, or why not. */
 export type RunnerWorkflowLaunch = {
     launched: Array<{ key: string; runId: string; agent: string; command?: string }>;
-    skipped: Array<{ key: string; reason: 'claimed' | 'no-route' | 'unknown-agent' | 'invalid' | 'limit' }>;
+    /** 2.10: `group` (its group full, `rules.maxPerGroup`), `prepare-failed` (no run: `apply` got `onError`). */
+    skipped: Array<{ key: string; reason: 'claimed' | 'no-route' | 'unknown-agent' | 'invalid' | 'limit' | 'group' | 'prepare-failed' }>;
 };
 /** 2.9: where a run of a workflow comes from. */
 export type RunnerRunOrigin = { workflow: string; trigger: string; object?: string; step?: number };

@@ -15,25 +15,76 @@
 //   …/claims.json                                       the objects being worked on, by key, with their expiry
 //   …/schedules.json                                    the times of the tenant (instead of the manifest's) and its zone
 //   …/steps/<runId>.json                                a step under way: event, object, route (it survives a restart)
+//   …/failures.json                                     2.10: the failed runs in a row of each object (rules.failuresToError)
+//
+// 2.10 (runner #7, phase R4): `prepare` gives the container of the agent a repository and variables (never kept: not in
+// a step, an event, a log); `group` and `rules.maxPerGroup` keep the runs of a group few; `rules.failuresToError`
+// lets an object fail a few times before `apply` gets `onError`; `rules.runMinutes` stops a run too long.
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { cronMatches, isTimeZone, parseCron, partsIn } from './cron.ts';
 import { FULL_NAME, PackageStore, type ActivePackages, type PackageSnapshot, type TenantPackages, type WorkflowManifest, type WorkflowTrigger } from './packages.ts';
-import type { PackageRunner, RunResult, RunScope } from './run.ts';
+import type { PackageRunner, PreparedContainer, RunResult, RunScope } from './run.ts';
 import { RunService, type RunOrigin, type RunRecord } from './runs.ts';
 
 export const WEBHOOK_ID = /^wh_[A-Za-z0-9_-]{20,64}$/;
 export const WEBHOOK_MAX_BODY = 1024 * 1024;
 const STATE_MAX = 1024 * 1024;
 const OBJECT_KEY_MAX = 300;
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+/** 2.10: the variables `prepare` may give: a name of the environment, none of the runner or of the harness. */
+const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,63}$/;
+const ENV_RESERVED = /^(RUNNER_|ANTHROPIC_|CLAUDE_|OPENCODE_|LD_|BASH_|DOCKER_)|^(PATH|HOME|USER|SHELL|ENV|PWD|NODE_OPTIONS|DISABLE_AUTOUPDATER|GIT_ASKPASS|GIT_CONFIG.*)$/;
+const ENV_MAX = 50;
+const ENV_VALUE_MAX = 10_000;
+const REF = /^(?!-)[A-Za-z0-9._/-]{1,250}$/;
+const GIT_USER = /^[A-Za-z0-9._-]{1,100}$/;
+
+/** 2.10: what `prepare` answered, checked: the container of the agent, or null when it is not one. */
+export function preparedOf(output: Record<string, unknown>): PreparedContainer | null {
+    const env: Record<string, string> = {};
+    if (output.env !== undefined) {
+        if (!object(output.env) || Object.keys(output.env).length > ENV_MAX) return null;
+        for (const [name, value] of Object.entries(output.env)) {
+            if (!ENV_NAME.test(name) || ENV_RESERVED.test(name) || typeof value !== 'string' || value.length > ENV_VALUE_MAX) return null;
+            env[name] = value;
+        }
+    }
+    const secret = output.secret ?? [];
+    if (!Array.isArray(secret) || !secret.every((name) => typeof name === 'string' && name in env)) return null;
+    let repository: PreparedContainer['repository'];
+    if (output.repository !== undefined) {
+        const given = output.repository;
+        if (!object(given) || typeof given.url !== 'string' || given.url.length > 2000) return null;
+        let url: URL;
+        try {
+            url = new URL(given.url);
+        } catch {
+            return null;
+        }
+        // An address https without credentials in it: the token comes from its variable only.
+        if (url.protocol !== 'https:' || url.username || url.password) return null;
+        if (given.ref !== undefined && (typeof given.ref !== 'string' || !REF.test(given.ref))) return null;
+        if (given.tokenEnv !== undefined && (typeof given.tokenEnv !== 'string' || !(given.tokenEnv in env))) return null;
+        if (given.username !== undefined && (typeof given.username !== 'string' || !GIT_USER.test(given.username))) return null;
+        repository = { url: given.url, ...(typeof given.ref === 'string' ? { ref: given.ref } : {}), ...(typeof given.tokenEnv === 'string' ? { tokenEnv: given.tokenEnv } : {}), ...(typeof given.username === 'string' ? { username: given.username } : {}) };
+    }
+    return { ...(repository ? { repository } : {}), env, secret: [...new Set(secret as string[])] };
+}
 /** The times a notification is tried again after it failed, ms (then it is given up: the app reads with `since`). */
 const NOTIFY_BACKOFF_MS = [1000, 5000, 30_000, 120_000, 600_000];
 
 type Snapshot = PackageSnapshot & { manifest: WorkflowManifest };
 
-/** An object a `select` gives: its key in the source, its state, the input of the agent, the route the source says. */
-export type WorkflowObject = { key: string; state?: string | string[]; input: Record<string, unknown>; route?: { agent: string; command?: string }; priority?: number };
+/**
+ * An object a `select` gives: its key in the source, its state, the input of the agent, the route the source says; 2.10:
+ * its group (`rules.maxPerGroup`) and the model of its run.
+ */
+export type WorkflowObject = {
+    key: string; state?: string | string[]; input: Record<string, unknown>; route?: { agent: string; command?: string }; priority?: number;
+    group?: string; options?: { model?: string; effort?: string };
+};
 
 /** A step under way, kept until `apply` has run. */
 type Step = {
@@ -50,11 +101,11 @@ type Step = {
     notified?: string[];
 };
 
-type Claim = { runId?: string; until: number };
+type Claim = { runId?: string; until: number; group?: string };
 
 export type WorkflowLaunch = {
     launched: Array<{ key: string; runId: string; agent: string; command?: string }>;
-    skipped: Array<{ key: string; reason: 'claimed' | 'no-route' | 'unknown-agent' | 'invalid' | 'limit' }>;
+    skipped: Array<{ key: string; reason: 'claimed' | 'no-route' | 'unknown-agent' | 'invalid' | 'limit' | 'group' | 'prepare-failed' }>;
 };
 
 export type WorkflowTriggerView = { id: string; type: WorkflowTrigger['type']; url?: string; path?: string; cron?: string; default?: string; timezone?: string; enabled: boolean };
@@ -97,6 +148,8 @@ export type WorkflowsDeps = {
     now?: () => number;
     fetch?: typeof fetch;
     notifyBackoffMs?: number[];
+    /** How long a minute of `rules.runMinutes` is, ms (the tests make it short). */
+    minuteMs?: number;
 };
 
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -462,9 +515,18 @@ export class Workflows {
             }
             const route = object(item.route) && typeof item.route.agent === 'string' ? { agent: item.route.agent, ...(typeof item.route.command === 'string' ? { command: item.route.command } : {}) } : undefined;
             const state = typeof item.state === 'string' || (Array.isArray(item.state) && item.state.every((value) => typeof value === 'string')) ? item.state as string | string[] : undefined;
-            objects.push({ key: item.key, input: item.input, ...(state !== undefined ? { state } : {}), ...(route ? { route } : {}), ...(typeof item.priority === 'number' ? { priority: item.priority } : {}) });
+            const group = typeof item.group === 'string' && item.group && item.group.length <= OBJECT_KEY_MAX ? item.group : undefined;
+            const options = object(item.options) ? {
+                ...(typeof item.options.model === 'string' && item.options.model && item.options.model.length <= 120 ? { model: item.options.model } : {}),
+                ...(typeof item.options.effort === 'string' && EFFORTS.includes(item.options.effort) ? { effort: item.options.effort } : {}),
+            } : {};
+            objects.push({
+                key: item.key, input: item.input, ...(state !== undefined ? { state } : {}), ...(route ? { route } : {}), ...(typeof item.priority === 'number' ? { priority: item.priority } : {}),
+                ...(group ? { group } : {}), ...(Object.keys(options).length ? { options } : {}),
+            });
         }
         const ordered = (chain ? objects.filter((item) => item.key === chain.key) : objects).sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
+        const steps: Array<Omit<Step, 'runId'>> = [];
         for (const [index, item] of ordered.entries()) {
             if (index >= manifest.rules.maxObjects) {
                 done.skipped.push({ key: item.key, reason: 'limit' });
@@ -483,30 +545,85 @@ export class Workflows {
                 done.skipped.push({ key: item.key, reason: 'unknown-agent' });
                 continue;
             }
-            if (!this.claim(tenant, workflow, item.key, manifest.rules.claimMinutes)) {
+            // 2.10: a group full (as many runs as `rules.maxPerGroup`) waits for the next event or time.
+            if (item.group && manifest.rules.maxPerGroup !== undefined && this.inGroup(tenant, workflow, item.group, item.key) >= manifest.rules.maxPerGroup) {
+                done.skipped.push({ key: item.key, reason: 'group' });
+                continue;
+            }
+            if (!this.claim(tenant, workflow, item.key, manifest.rules.claimMinutes, item.group)) {
                 done.skipped.push({ key: item.key, reason: 'claimed' });
                 continue;
             }
-            const step: Omit<Step, 'runId'> = { tenant, workflow, trigger, event, object: item, agent, ...(route.command ? { command: route.command } : {}), step: chain?.step ?? 1, status: 'running' };
-            const runId = this.submit(snapshot, scope, step);
-            done.launched.push({ key: item.key, runId, agent, ...(route.command ? { command: route.command } : {}) });
+            steps.push({ tenant, workflow, trigger, event, object: item, agent, ...(route.command ? { command: route.command } : {}), step: chain?.step ?? 1, status: 'running' });
+        }
+        // 2.10: the container of each agent prepared, all together, just before its run; one that fails is no run.
+        const started = await Promise.all(steps.map(async (step) => {
+            let prepared: PreparedContainer | undefined;
+            if (manifest.hooks.prepare) {
+                const answer = await this.deps.runner.hook(tenant, snapshot, 'prepare', {
+                    hook: 'prepare', trigger, event: step.event, object: step.object, agent: step.agent, ...(step.command ? { command: step.command } : {}), step: step.step,
+                });
+                prepared = answer.ok ? preparedOf(answer.output) ?? undefined : undefined;
+                if (!prepared) {
+                    this.deps.log('workflow prepare failed', { tenant, workflow, object: step.object.key, error: answer.ok ? 'invalid-output' : answer.error });
+                    const runId = RunService.newId();
+                    this.track(this.applyStep({ ...step, runId }, { runId, status: 'error', error: 'prepare-failed' }));
+                    return { step, runId: undefined };
+                }
+            }
+            return { step, runId: this.submit(snapshot, scope, step, prepared) };
+        }));
+        for (const { step, runId } of started) {
+            if (runId) done.launched.push({ key: step.object.key, runId, agent: step.agent, ...(step.command ? { command: step.command } : {}) });
+            else done.skipped.push({ key: step.object.key, reason: 'prepare-failed' });
         }
         this.deps.log('workflow launched', { tenant, workflow, trigger, launched: done.launched.length, skipped: done.skipped.length });
         return done;
     }
 
+    /** Whether a claim holds: its time is not over, and its run is not over with its `apply` lost to a restart. */
+    private holds(tenant: string, workflow: string, held: Claim | undefined): boolean {
+        if (!held || held.until <= this.now()) return false;
+        const record = held.runId ? this.deps.runs.get(tenant, held.runId) : undefined;
+        return !held.runId || !record || !RunService.isFinal(record.status) || existsSync(this.stepFile(tenant, workflow, held.runId));
+    }
+
     /** Takes the claim on an object: false when another run holds it (and its time is not over). */
-    private claim(tenant: string, workflow: string, key: string, minutes: number): boolean {
+    private claim(tenant: string, workflow: string, key: string, minutes: number, group?: string): boolean {
         const claims = this.claims(tenant, workflow);
-        const held = claims[key];
-        if (held && held.until > this.now()) {
-            const record = held.runId ? this.deps.runs.get(tenant, held.runId) : undefined;
-            // A claim whose run is over (its `apply` lost to a restart) does not hold.
-            if (!held.runId || !record || !RunService.isFinal(record.status) || existsSync(this.stepFile(tenant, workflow, held.runId))) return false;
-        }
-        claims[key] = { until: this.now() + minutes * 60_000 };
+        if (this.holds(tenant, workflow, claims[key])) return false;
+        claims[key] = { until: this.now() + minutes * 60_000, ...(group ? { group } : {}) };
         this.saveClaims(tenant, workflow, claims);
         return true;
+    }
+
+    /** 2.10: the objects of a group being worked on (their claims hold), but `key`. */
+    private inGroup(tenant: string, workflow: string, group: string, key: string): number {
+        return Object.entries(this.claims(tenant, workflow)).filter(([other, claim]) => other !== key && claim.group === group && this.holds(tenant, workflow, claim)).length;
+    }
+
+    private failuresFile(tenant: string, workflow: string) {
+        return join(this.dir(tenant, workflow), 'failures.json');
+    }
+
+    /** 2.10: the failed runs in a row of an object, after this outcome: one more when it failed, none when it went well. */
+    private countFailure(tenant: string, workflow: string, key: string, failed: boolean): number {
+        const file = this.failuresFile(tenant, workflow);
+        const failures = readJson(file, {} as Record<string, number>);
+        const count = failed ? (failures[key] ?? 0) + 1 : 0;
+        if (count === (failures[key] ?? 0)) return count;
+        if (count) failures[key] = count;
+        else delete failures[key];
+        writeJsonFile(file, failures);
+        return count;
+    }
+
+    private forgetFailures(tenant: string, workflow: string, key: string) {
+        const file = this.failuresFile(tenant, workflow);
+        const failures = readJson(file, {} as Record<string, number>);
+        if (!(key in failures)) return;
+        delete failures[key];
+        writeJsonFile(file, failures);
     }
 
     private release(tenant: string, workflow: string, key: string, runId: string) {
@@ -518,7 +635,7 @@ export class Workflows {
     }
 
     /** The run of the agent of a step, in the background; refused at once, it goes to `apply` as an error. */
-    private submit(snapshot: Snapshot, scope: RunScope, step: Omit<Step, 'runId'>): string {
+    private submit(snapshot: Snapshot, scope: RunScope, step: Omit<Step, 'runId'>, prepared?: PreparedContainer): string {
         const { manifest } = snapshot;
         const { tenant, workflow } = step;
         const hold = manifest.rules.holdWrites;
@@ -526,11 +643,17 @@ export class Workflows {
         const session = `w${createHash('sha256').update(`${workflow}|${step.object.key}`).digest('hex').slice(0, 40)}`;
         let record: RunRecord;
         try {
-            record = this.deps.runs.submit({ kind: 'agent', name: step.agent, ...(step.command ? { command: step.command } : {}), input: step.object.input }, scope, {
+            record = this.deps.runs.submit({
+                kind: 'agent', name: step.agent, ...(step.command ? { command: step.command } : {}), input: step.object.input,
+                // 2.10: the model of the object, among those of the tenant.
+                ...(step.object.options ? { options: step.object.options } : {}),
+            }, scope, {
                 writes: hold === false ? 'auto' : 'hold',
                 ...(Array.isArray(hold) ? { holdTools: hold.map((tool) => PackageStore.toolName(snapshot.record.owner, tool)) } : {}),
                 origin,
                 session,
+                ...(prepared ? { prepared } : {}),
+                ...(manifest.rules.runMinutes ? { timeoutMs: manifest.rules.runMinutes * (this.deps.minuteMs ?? 60_000) } : {}),
             });
         } catch (error) {
             const runId = RunService.newId();
@@ -541,7 +664,7 @@ export class Workflows {
         }
         writeJsonFile(this.stepFile(tenant, workflow, record.runId), { ...step, runId: record.runId });
         const claims = this.claims(tenant, workflow);
-        claims[step.object.key] = { runId: record.runId, until: claims[step.object.key]?.until ?? this.now() + manifest.rules.claimMinutes * 60_000 };
+        claims[step.object.key] = { runId: record.runId, until: claims[step.object.key]?.until ?? this.now() + manifest.rules.claimMinutes * 60_000, ...(step.object.group ? { group: step.object.group } : {}) };
         this.saveClaims(tenant, workflow, claims);
         // It may have started, or ended, before its step was written: its watcher found nothing then.
         const now = this.deps.runs.get(tenant, record.runId);
@@ -599,12 +722,24 @@ export class Workflows {
         const { tenant, workflow } = step;
         const snapshot = this.snapshot(workflow);
         const failed = result.status !== 'ok' && result.status !== 'below-threshold';
+        // 2.10: under `rules.failuresToError` failures in a row the object is released as it is, to be tried again at
+        // the next event; at that many `apply` gets `onError`, and the count starts again. A run that went well ends it.
+        const failures = this.countFailure(tenant, workflow, step.object.key, failed);
+        const threshold = snapshot?.manifest.rules.failuresToError ?? 1;
+        if (failed && failures < threshold) {
+            rmSync(this.stepFile(tenant, workflow, step.runId), { force: true });
+            this.release(tenant, workflow, step.object.key, step.runId);
+            this.deps.log('workflow run failed, object released', { tenant, workflow, run: result.runId, failures, of: threshold });
+            return;
+        }
+        if (failed) this.forgetFailures(tenant, workflow, step.object.key);
         try {
             if (snapshot?.manifest.hooks.apply) {
                 const applied = await this.deps.runner.hook(tenant, snapshot, 'apply', {
                     hook: 'apply', trigger: step.trigger, event: step.event, object: step.object, agent: step.agent, ...(step.command ? { command: step.command } : {}), step: step.step,
                     run: { runId: result.runId, status: result.status, ...(result.output !== undefined ? { output: result.output } : {}), ...(result.error ? { error: result.error } : {}), ...(result.writes ? { writes: result.writes } : {}) },
                     ...(failed && snapshot.manifest.rules.onError ? { onError: snapshot.manifest.rules.onError } : {}),
+                    ...(failed ? { failures } : {}),
                     state: this.state(tenant, workflow),
                 });
                 if (applied.ok) this.keepState(tenant, workflow, applied.output);

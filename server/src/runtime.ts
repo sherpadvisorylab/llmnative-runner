@@ -40,6 +40,8 @@ export type RuntimeDeps = {
     /** 2.9: how the notifications to the apps are sent (a fake in the tests), and their waits between tries. */
     fetch?: typeof fetch;
     notifyBackoffMs?: number[];
+    /** 2.10: how long a minute of `rules.runMinutes` is, ms (short in the tests). */
+    workflowMinuteMs?: number;
     now?: () => number;
 };
 
@@ -115,6 +117,7 @@ export class Runtime {
             log: deps.log,
             ...(deps.fetch ? { fetch: deps.fetch } : {}),
             ...(deps.notifyBackoffMs ? { notifyBackoffMs: deps.notifyBackoffMs } : {}),
+            ...(deps.workflowMinuteMs ? { minuteMs: deps.workflowMinuteMs } : {}),
             ...(deps.now ? { now: deps.now } : {}),
         });
         this.workflows.start({ clock: deps.workflowClock !== false });

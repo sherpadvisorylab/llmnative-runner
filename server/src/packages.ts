@@ -87,6 +87,12 @@ export type WorkflowRules = {
     holdWrites: boolean | string[];
     /** `apply` waits for a person. */
     approveApply: boolean;
+    /** 2.10: runs at once on the objects of one group (`group` of `select`); none: no limit. */
+    maxPerGroup?: number;
+    /** 2.10: failed runs in a row on an object before `apply` gets `onError` (1: at the first, as in 2.9). */
+    failuresToError: number;
+    /** 2.10: how long a run of the workflow may last, minutes; none: no limit. */
+    runMinutes?: number;
 };
 
 export type WorkflowManifest = {
@@ -97,7 +103,8 @@ export type WorkflowManifest = {
     description: string;
     /** The runtime of its hooks, which run as tools do: a container each, the network declared, the config of the tenant. */
     runtime: ToolRuntime;
-    hooks: { verify?: string[]; select: string[]; apply?: string[] };
+    /** 2.10: `prepare` gives the container of the agent a repository and variables, just before its run. */
+    hooks: { verify?: string[]; select: string[]; apply?: string[]; prepare?: string[] };
     network: string[];
     config: ConfigField[];
     timeoutSeconds: number;
@@ -187,8 +194,8 @@ function workflowOf(name: string, given: Record<string, unknown>, problems: stri
     const hooks = object(given.hooks) ? given.hooks : {};
     if (!object(given.hooks)) problems.push('hooks must be an object');
     if (!words(hooks.select)) problems.push('hooks.select must be a command (a list of 1 to 20 words)');
-    for (const hook of ['verify', 'apply'] as const) if (hooks[hook] !== undefined && !words(hooks[hook])) problems.push(`hooks.${hook} must be a command (a list of 1 to 20 words)`);
-    for (const hook of Object.keys(hooks)) if (!['verify', 'select', 'apply'].includes(hook)) problems.push(`hooks.${hook}: only verify, select and apply`);
+    for (const hook of ['verify', 'apply', 'prepare'] as const) if (hooks[hook] !== undefined && !words(hooks[hook])) problems.push(`hooks.${hook} must be a command (a list of 1 to 20 words)`);
+    for (const hook of Object.keys(hooks)) if (!['verify', 'select', 'apply', 'prepare'].includes(hook)) problems.push(`hooks.${hook}: only verify, select, apply and prepare`);
     const { config, timeout } = containerOf(given, problems);
     const agents = given.agents;
     if (!Array.isArray(agents) || !agents.length || agents.length > 20 || !agents.every(packageRef)) problems.push('agents must be a list of 1 to 20 names of agents');
@@ -245,14 +252,19 @@ function workflowOf(name: string, given: Record<string, unknown>, problems: stri
         maxSteps: whole(rules.maxSteps, 1, 50, 10, 'rules.maxSteps', problems),
         holdWrites: Array.isArray(holdWrites) ? holdWrites.map(String) : holdWrites === true,
         approveApply: rules.approveApply === true,
+        ...(rules.maxPerGroup !== undefined ? { maxPerGroup: whole(rules.maxPerGroup, 1, 100, 1, 'rules.maxPerGroup', problems) } : {}),
+        failuresToError: whole(rules.failuresToError, 1, 20, 1, 'rules.failuresToError', problems),
+        ...(rules.runMinutes !== undefined ? { runMinutes: whole(rules.runMinutes, 1, 1440, 60, 'rules.runMinutes', problems) } : {}),
     };
+    // A claim shorter than its run would let a second run take the object while the first works.
+    if (checkedRules.runMinutes !== undefined && checkedRules.runMinutes > checkedRules.claimMinutes) problems.push('rules.runMinutes must not be over rules.claimMinutes');
     if (problems.length) return { problems };
     const commandOf = (value: unknown) => (value as string[]).map(String);
     return {
         manifest: {
             kind: 'workflow', name, version: String(given.version), label: String(given.label), description: String(given.description),
             runtime: given.runtime as ToolRuntime,
-            hooks: { select: commandOf(hooks.select), ...(hooks.verify ? { verify: commandOf(hooks.verify) } : {}), ...(hooks.apply ? { apply: commandOf(hooks.apply) } : {}) },
+            hooks: { select: commandOf(hooks.select), ...(hooks.verify ? { verify: commandOf(hooks.verify) } : {}), ...(hooks.apply ? { apply: commandOf(hooks.apply) } : {}), ...(hooks.prepare ? { prepare: commandOf(hooks.prepare) } : {}) },
             network: ((given.network as string[] | undefined) ?? []).map(String), config, timeoutSeconds: timeout,
             triggers, routing, ...(handoff ? { handoff } : {}), rules: checkedRules,
             agents: named, tools: (tools as string[]).map(String),

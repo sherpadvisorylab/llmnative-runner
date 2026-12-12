@@ -324,7 +324,7 @@ paths:
       responses: { '202': { description: '{ accepted: true } — verify, select, the runs and apply follow in the background' }, '404': { description: 'an address unknown, or the workflow off' }, '413': { description: too large }, '429': { description: 'busy: WEBHOOKS_PER_MINUTE of the tenant (60)' } }
   /v1/run:
     post:
-      summary: '(tenant, run, 2.7) Runs a package switched on for the tenant; synchronously without wait or async (as in 2.7), in the background with them (2.8). 2.9 — kind workflow starts a workflow by hand (its trigger run, or the one in command) with input as the event: 202 { launched: [{ key, runId, agent, command? }], skipped: [{ key, reason: claimed|no-route|unknown-agent|invalid|limit }] }'
+      summary: '(tenant, run, 2.7) Runs a package switched on for the tenant; synchronously without wait or async (as in 2.7), in the background with them (2.8). 2.9 — kind workflow starts a workflow by hand (its trigger run, or the one in command) with input as the event: 202 { launched: [{ key, runId, agent, command? }], skipped: [{ key, reason: claimed|no-route|unknown-agent|invalid|limit|group|prepare-failed (2.10) }] }. 2.10 — hooks.prepare gives the container of the agent a repository (cloned in its work area, its token read from a variable by a credential helper) and variables (secret ones masked in every output); a select object may have group (rules.maxPerGroup) and options { model, effort }; rules.failuresToError and rules.runMinutes (error run-timeout)'
       parameters:
         - { $ref: '#/components/parameters/tenant' }
         - { $ref: '#/components/parameters/user' }

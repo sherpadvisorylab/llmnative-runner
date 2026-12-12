@@ -180,16 +180,19 @@ export function dockerChatHost(command = 'docker', network?: string, limits: { m
  * written from RUNNER_MCP (the token of the chat never on a command line), for opencode its configuration in
  * OPENCODE_CONFIG_CONTENT. opencode takes a message too long for an argument as an attached file.
  */
-export function chatScript(engine: 'claude-code' | 'opencode', continued: boolean, tools = false, input: 'env' | 'file' | 'attach' = 'env', system = false, files = false): string {
+export function chatScript(engine: 'claude-code' | 'opencode', continued: boolean, tools = false, input: 'env' | 'file' | 'attach' = 'env', system = false, files = false, prepared = false): string {
     if (engine === 'claude-code') {
         // The subscription, never an API key; the prompt from stdin (the list of tools would take it).
         const mcp = tools ? `umask 077 && printf '%s' "$RUNNER_MCP" > /tmp/tools-mcp.json && ` : '';
-        const allow = tools ? ' --mcp-config /tmp/tools-mcp.json --allowedTools mcp__tools' : '';
+        // 2.10: a container prepared by a workflow: the agent works with its own commands (Bash) and edits its files.
+        const allowed = [...(tools ? ['mcp__tools'] : []), ...(prepared ? ['Bash', 'Edit', 'Write', 'NotebookEdit'] : [])];
+        const allow = `${tools ? ' --mcp-config /tmp/tools-mcp.json' : ''}${allowed.length ? ` --allowedTools ${allowed.join(' ')}` : ''}`;
+        const disallowed = prepared ? '' : ` --disallowedTools ${files ? 'Bash' : 'Edit Write NotebookEdit Bash'}`;
         const message = input === 'env' ? `printf '%s' "$RUNNER_PROMPT"` : `cat ${CHAT_MESSAGE_FILE}`;
         // The files of the messages are outside the folder of the chat: Claude Code reads only where it is let (--add-dir).
         // The system prompt of the message (2.3) from its file, apart from the message.
         const instructions = system ? ` --append-system-prompt-file ${SYSTEM_FILE}` : '';
-        return `mkdir -p ${CHAT_FILES_DIR} ${CHAT_WORK_DIR} && cd ${CHAT_WORK_DIR} && ${mcp}${message} | env -u ANTHROPIC_API_KEY -u RUNNER_MCP DISABLE_AUTOUPDATER=1 claude -p --output-format stream-json --verbose --include-partial-messages --model "$RUNNER_MODEL"\${RUNNER_EFFORT:+ --effort "$RUNNER_EFFORT"}${continued ? ' --continue' : ''}${instructions}${allow} --add-dir ${CHAT_FILES_DIR} --disallowedTools ${files ? 'Bash' : 'Edit Write NotebookEdit Bash'}`;
+        return `mkdir -p ${CHAT_FILES_DIR} ${CHAT_WORK_DIR} && cd ${CHAT_WORK_DIR} && ${mcp}${message} | env -u ANTHROPIC_API_KEY -u RUNNER_MCP DISABLE_AUTOUPDATER=1 claude -p --output-format stream-json --verbose --include-partial-messages --model "$RUNNER_MODEL"\${RUNNER_EFFORT:+ --effort "$RUNNER_EFFORT"}${continued ? ' --continue' : ''}${instructions}${allow} --add-dir ${CHAT_FILES_DIR}${disallowed}`;
     }
     const message = input === 'env' ? '"$RUNNER_PROMPT"' : input === 'attach' ? `-f ${CHAT_MESSAGE_FILE} "Answer the message in the attached file."` : `"$(cat ${CHAT_MESSAGE_FILE})"`;
     // Its JSON events (3.0): the text part by part, the tokens of each step, an error said as one.
@@ -197,7 +200,7 @@ export function chatScript(engine: 'claude-code' | 'opencode', continued: boolea
 }
 
 /** The variables of a message that give the harness its permissions and, with tools, the MCP server of the client. */
-export function chatConfig(engine: 'claude-code' | 'opencode', tools: { list: ChatTool[]; url: string; token: string } | undefined, system = false, files = false): Record<string, string> {
+export function chatConfig(engine: 'claude-code' | 'opencode', tools: { list: ChatTool[]; url: string; token: string } | undefined, system = false, files = false, prepared = false): Record<string, string> {
     // The harness sees the tools as MCP has them; what the runner keeps of them (endsTurn) stays here.
     const environment = tools ? { RUNNER_TOOLS: JSON.stringify(tools.list.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))), RUNNER_TOOLS_URL: tools.url, RUNNER_TOOLS_TOKEN: tools.token } : undefined;
     if (engine === 'claude-code') {
@@ -205,7 +208,7 @@ export function chatConfig(engine: 'claude-code' | 'opencode', tools: { list: Ch
     }
     return {
         OPENCODE_CONFIG_CONTENT: JSON.stringify(opencodeConfigWith({
-            permission: { edit: files ? 'allow' : 'deny', bash: 'deny' },
+            permission: { edit: files || prepared ? 'allow' : 'deny', bash: prepared ? 'allow' : 'deny' },
             ...(environment ? { mcp: { tools: { type: 'local', command: ['node', MCP_SCRIPT], environment } } } : {}),
         }, system)),
     };
@@ -350,7 +353,29 @@ type Chat = {
     stopped?: 'silent' | 'stopped' | 'ended';
     /** 2.8: the harness may write files in its folder (an agent of a package working in its area). */
     files?: boolean;
+    /** 2.10: its container prepared by a workflow: these variables in its environment, these values never said. */
+    prepared?: { env: Record<string, string>; secret: string[] };
 };
+
+/** 2.10: the repository a workflow gives the container of its agent (`prepare`): `tokenEnv` and `username` checked by their form. */
+export type ChatRepository = { url: string; ref?: string; tokenEnv?: string; username?: string };
+
+/**
+ * 2.10: clones a repository in the work area of a chat. The token is read by a credential helper from the variable that
+ * holds it (the helper names the variable, never the value): not in the URL, not in `.git/config`, not in a log. The
+ * address and the branch come in variables, never in the code of the script.
+ */
+export function cloneScript(repository: ChatRepository): string {
+    const helper = repository.tokenEnv
+        ? `git config --global credential.helper '!f() { test "$1" = get || exit 0; echo "username=${repository.username ?? 'x-access-token'}"; echo "password=$${repository.tokenEnv}"; }; f' && `
+        : '';
+    return [
+        `set -e; mkdir -p ${CHAT_WORK_DIR} && cd ${CHAT_WORK_DIR}`,
+        `${helper}git clone -q ${repository.ref ? '--branch "$RUNNER_REPO_REF" ' : ''}-- "$RUNNER_REPO_URL" .`,
+        // The skills of the package (.claude/skills) are not part of the repository.
+        `printf '%s\\n' .claude/skills/ >> .git/info/exclude`,
+    ].join('\n');
+}
 
 export type Keys = { env: Record<string, string>; accounts: Record<string, Array<{ id: string; label?: string }>> };
 
@@ -402,7 +427,7 @@ export class ServerChats {
     }
 
     /** A chat of a person (or of the tenant): its container started, idle until a message. */
-    async start(id: string, user: string | undefined, tools?: unknown, label: { app?: string; project?: string } = {}, options: { files?: boolean } = {}): Promise<{ id: string }> {
+    async start(id: string, user: string | undefined, tools?: unknown, label: { app?: string; project?: string } = {}, options: { files?: boolean; prepared?: { env: Record<string, string>; secret: string[] } } = {}): Promise<{ id: string }> {
         if (!CHAT_ID.test(id)) throw new ChatError('invalid', 400);
         const existing = this.chats.get(id);
         if (existing) {
@@ -419,9 +444,28 @@ export class ServerChats {
         await this.deps.host.start(container, this.deps.image, this.deps.tenant).catch(() => {
             throw new ChatError('failed', 502);
         });
-        this.chats.set(id, { id, ...(user ? { user } : {}), label, container, messages: 0, busy: false, lastActive: this.now(), tools: this.deps.toolsUrl ? toolsOf(tools) : [], token: randomBytes(24).toString('hex'), calls: new Map(), ...(options.files ? { files: true } : {}) });
+        this.chats.set(id, { id, ...(user ? { user } : {}), label, container, messages: 0, busy: false, lastActive: this.now(), tools: this.deps.toolsUrl ? toolsOf(tools) : [], token: randomBytes(24).toString('hex'), calls: new Map(), ...(options.files ? { files: true } : {}), ...(options.prepared ? { prepared: options.prepared } : {}) });
         this.deps.log('chat started', { tenant: this.deps.tenant, chat: id, ...(user ? { user } : {}), ...label });
         return { id };
+    }
+
+    /** 2.10: the values of a chat never said (those its workflow marked secret). */
+    secretsOf(id: string): string[] {
+        const prepared = this.chats.get(id)?.prepared;
+        return prepared ? prepared.secret.map((name) => prepared.env[name]).filter((value): value is string => typeof value === 'string' && value.length > 0) : [];
+    }
+
+    /** 2.10: the repository its workflow gave, cloned in the work area of a chat; false when it could not be (nothing said of why). */
+    async clone(id: string, repository: ChatRepository): Promise<boolean> {
+        const chat = this.chats.get(id);
+        if (!chat) return false;
+        const code = await this.deps.host.exec(chat.container, cloneScript(repository), {
+            ...(chat.prepared?.env ?? {}),
+            RUNNER_REPO_URL: repository.url,
+            ...(repository.ref ? { RUNNER_REPO_REF: repository.ref } : {}),
+        }, () => undefined).catch(() => 1);
+        this.deps.log(code === 0 ? 'chat repository cloned' : 'chat repository not cloned', { tenant: this.deps.tenant, chat: id, ...(code === 0 ? {} : { code }) });
+        return code === 0;
     }
 
     /** 2.8: the container of a chat (to copy files in and out of it). */
@@ -539,7 +583,7 @@ export class ServerChats {
                         emit(event);
                     }
                 });
-                const code = await this.deps.host.exec(chat.container, chatScript(engine, chat.messages > 0, !!offered, input, system, !!chat.files), { ...keys, ...chatConfig(engine, offered, system, !!chat.files), ...(input === 'env' ? { RUNNER_PROMPT: text } : {}), ...(launch.context ? { RUNNER_CONTEXT: JSON.stringify(launch.context) } : {}) }, (chunk) => {
+                const code = await this.deps.host.exec(chat.container, chatScript(engine, chat.messages > 0, !!offered, input, system, !!chat.files, !!chat.prepared), { ...(chat.prepared?.env ?? {}), ...keys, ...chatConfig(engine, offered, system, !!chat.files, !!chat.prepared), ...(input === 'env' ? { RUNNER_PROMPT: text } : {}), ...(launch.context ? { RUNNER_CONTEXT: JSON.stringify(launch.context) } : {}) }, (chunk) => {
                     heard = this.now();
                     tail = (tail + chunk).slice(-4000);
                     reader.push(chunk);
@@ -552,7 +596,7 @@ export class ServerChats {
                     ...(chat.stopped ? { stopped: chat.stopped } : {}),
                     ...(usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens } : {}),
                     ...(credit ? { outOfCreditUntil: new Date(credit.until).toISOString(), creditFrom: credit.from } : {}),
-                    ...(code !== 0 && !chat.stopped ? { tail: tail.replace(/sk-ant-[A-Za-z0-9_-]+/g, '[token]').slice(-300) } : {}),
+                    ...(code !== 0 && !chat.stopped ? { tail: this.secretsOf(id).reduce((text, secret) => text.split(secret).join('***'), tail).replace(/sk-ant-[A-Za-z0-9_-]+/g, '[token]').slice(-300) } : {}),
                 });
                 // The outcome of the message (3.0): how it ended, its tokens, the account that paid, the model.
                 const outcome = (status: RunOutcome['status'], until?: number): RunOutcome => ({

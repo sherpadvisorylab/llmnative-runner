@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, wri
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { PackageError } from './packages.ts';
-import type { HeldWrite, PackageRunner, PreparedRun, RunHooks, RunProgress, RunRequest, RunResult, RunScope } from './run.ts';
+import type { HeldWrite, PackageRunner, PreparedContainer, PreparedRun, RunHooks, RunProgress, RunRequest, RunResult, RunScope } from './run.ts';
 
 export type RunState = 'queued' | 'running' | RunResult['status'];
 
@@ -53,6 +53,10 @@ export type RunOptions = {
     interactive?: boolean;
     /** The work area kept between its runs (an agent "harness"). */
     session?: string;
+    /** 2.10: its container prepared by its workflow (`prepare`): kept in memory only, never on the volume. */
+    prepared?: PreparedContainer;
+    /** 2.10: how long it may run (`rules.runMinutes`): then it is stopped and ends as an error `run-timeout`. */
+    timeoutMs?: number;
 };
 
 export const SESSION_ID = /^[A-Za-z0-9_-]{1,80}$/;
@@ -79,6 +83,9 @@ type Live = {
     scope: RunScope;
     options: RunOptions;
     cancelled: boolean;
+    /** 2.10: it ran past its time. */
+    expired?: boolean;
+    timer?: ReturnType<typeof setTimeout>;
     /** The writes waiting for the person of an interactive run, by id. */
     approvals: Map<string, (decision: { approved: boolean; input?: Record<string, unknown>; reason?: string }) => void>;
 };
@@ -180,6 +187,17 @@ export class RunService {
         };
         this.save(live.record);
         this.emit(live.record, { type: 'status', status, ...(result ? { result } : {}) });
+        // 2.10: its time counts while it runs; waiting for a person, or over, it stops counting.
+        if (status === 'running' && live.options.timeoutMs && !live.timer) {
+            live.timer = setTimeout(() => {
+                live.expired = true;
+                this.deps.log('run past its time', { tenant: live.record.tenant, run: live.record.runId });
+            }, live.options.timeoutMs);
+            live.timer.unref?.();
+        } else if (status !== 'running' && status !== 'queued' && live.timer) {
+            clearTimeout(live.timer);
+            live.timer = undefined;
+        }
         for (const watcher of this.watchers) {
             try {
                 watcher(live.record);
@@ -339,11 +357,17 @@ export class RunService {
                     },
                 },
             } : {}),
-            cancelled: () => live.cancelled,
+            cancelled: () => live.cancelled || !!live.expired,
+            ...(live.options.prepared ? { prepared: live.options.prepared } : {}),
         };
     }
 
     private finished(live: Live, result: RunResult) {
+        if (live.expired && !live.cancelled) {
+            const { output: _output, ...rest } = result;
+            this.setStatus(live, 'error', { ...rest, status: 'error', error: 'run-timeout' });
+            return;
+        }
         const status = live.cancelled ? 'cancelled' : result.status;
         this.setStatus(live, status, { ...result, status });
     }

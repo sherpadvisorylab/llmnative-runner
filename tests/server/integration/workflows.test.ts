@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { createHmac } from 'node:crypto';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,7 +27,7 @@ afterEach(() => {
 });
 
 type Hook = (hook: string, input: any) => unknown;
-type Harness = (turn: { system: string; prompt: string; call: (name: string, input: unknown) => Promise<{ result?: unknown; isError?: boolean }> }) => Promise<string>;
+type Harness = (turn: { system: string; prompt: string; call: (name: string, input: unknown) => Promise<{ result?: unknown; isError?: boolean }>; env: Record<string, string>; stopped: Promise<void> }) => Promise<string>;
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -76,25 +76,31 @@ const github = (calls: Array<{ hook: string; input: any }>, objects: (input: any
     return { state: { ...input.state, applied: [...(input.state.applied ?? []), input.run.status] } };
 };
 
-async function start(options: { hook?: Hook; harness?: Harness; tool?: (spec: ToolSpec) => { code?: number; stdout: string }; fetch?: typeof fetch } = {}) {
+async function start(options: { hook?: Hook; harness?: Harness; tool?: (spec: ToolSpec) => { code?: number; stdout: string }; fetch?: typeof fetch; clone?: (env: Record<string, string>) => number; minuteMs?: number } = {}) {
     const dataDir = mkdtempSync(join(tmpdir(), 'runner-workflows-'));
     const lines: Array<Record<string, unknown>> = [];
     const written = new Map<string, string>();
+    /** 2.10: what ran in the containers of the chats: the clone of a repository, the messages of the harness. */
+    const execs: Array<{ script: string; env: Record<string, string> }> = [];
+    const stops = new Map<string, () => void>();
     const host: ChatHost = {
         async start() {},
-        async exec(container, _script, env, onOutput) {
+        async exec(container, script, env, onOutput) {
+            execs.push({ script, env });
+            if (script.includes('git clone')) return options.clone?.(env) ?? 0;
+            const stopped = new Promise<void>((resolve) => stops.set(container, resolve));
             const mcp = env.RUNNER_MCP ? JSON.parse(env.RUNNER_MCP).mcpServers.tools.env : undefined;
             const call = async (name: string, input: unknown) => {
                 const response = await fetch(mcp.RUNNER_TOOLS_URL, { method: 'POST', headers: { 'content-type': 'application/json', 'x-chat-token': mcp.RUNNER_TOOLS_TOKEN }, body: JSON.stringify({ name, input }) });
                 return response.json() as Promise<{ result?: unknown; isError?: boolean }>;
             };
-            const text = await (options.harness ?? (async () => '{"pages":1}'))({ system: written.get(`${container}:system`) ?? '', prompt: written.get(`${container}:prompt`) ?? '', call });
+            const text = await (options.harness ?? (async () => '{"pages":1}'))({ system: written.get(`${container}:system`) ?? '', prompt: written.get(`${container}:prompt`) ?? '', call, env, stopped });
             onOutput(`${JSON.stringify({ type: 'result', result: text, usage: { input_tokens: 20, output_tokens: 6 } })}\n`);
             return 0;
         },
         async remove() {},
         async write(container, path, data) { written.set(`${container}:${path.includes('system') ? 'system' : 'prompt'}`, Buffer.from(data).toString('utf8')); },
-        async interrupt() {},
+        async interrupt(container) { stops.get(container)?.(); },
         async copyIn() {},
         async copyOut() { return Buffer.from('area'); },
     };
@@ -119,6 +125,7 @@ async function start(options: { hook?: Hook; harness?: Harness; tool?: (spec: To
         workflowClock: false,
         notifyBackoffMs: [10, 10, 10],
         ...(options.fetch ? { fetch: options.fetch } : {}),
+        ...(options.minuteMs ? { workflowMinuteMs: options.minuteMs } : {}),
     };
     const runtime = new Runtime(deps);
     runtimes.push(runtime);
@@ -161,7 +168,7 @@ async function start(options: { hook?: Hook; harness?: Harness; tool?: (spec: To
         return call('POST', path, { raw: body, headers: { 'content-type': 'application/json', 'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(body).digest('hex')}` } });
     };
     const runs = async (query = '') => (await call('GET', `/v1/runs${query}`, { key: acme })).json.runs as any[];
-    return { runtime, call, cms, acme, register, ready, post, runs, lines, specs, dataDir, base };
+    return { runtime, call, cms, acme, register, ready, post, runs, lines, specs, dataDir, base, execs };
 }
 
 describe('workflows (2.9)', () => {
@@ -448,5 +455,172 @@ describe('workflows (2.9)', () => {
         expect(apply).toHaveLength(1);
         expect(apply[0]!.input).toMatchObject({ run: { status: 'error', error: 'interrupted' }, onError: 'status:blocked' });
         expect(JSON.parse(readFileSync(join(config.dataDir, 'tenants', 'acme', 'data', 'cms', 'issues', 'claims.json'), 'utf8'))).toEqual({});
+    });
+});
+
+// 2.10 (runner #7, phase R4): the container of the agent prepared by its workflow, groups, failures in a row, the time
+// of a run, the model of an object.
+const GH_TOKEN = `ghs_${'a1'.repeat(18)}`;
+const hooksWithPrepare = { verify: ['node', 'hooks/verify.mjs'], select: ['node', 'hooks/select.mjs'], apply: ['node', 'hooks/apply.mjs'], prepare: ['node', 'hooks/prepare.mjs'] };
+const withPrepare = (calls: Array<{ hook: string; input: any }>, prepare: (input: any) => unknown, objects?: (input: any) => unknown[]): Hook => {
+    const base = github(calls, objects);
+    return (hook, input) => {
+        if (hook !== 'prepare') return base(hook, input);
+        calls.push({ hook, input });
+        return prepare(input);
+    };
+};
+const repository = () => ({ repository: { url: 'https://github.com/acme/shop.git', ref: 'playbook', tokenEnv: 'GITHUB_TOKEN' }, env: { GITHUB_TOKEN: GH_TOKEN, GITHUB_REPOSITORY: 'acme/shop' }, secret: ['GITHUB_TOKEN'] });
+/** Every file the runner wrote on its volume, as text. */
+const filesOf = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? filesOf(join(dir, entry.name)) : [readFileSync(join(dir, entry.name), 'utf8')]));
+const applies = (calls: Array<{ hook: string; input: any }>) => calls.filter((item) => item.hook === 'apply');
+
+describe('workflows (2.10)', () => {
+    it('AC1 and AC2: prepare gives the container a repository and variables, its secret never said; without it, the harness of 2.9', async () => {
+        const calls: Array<{ hook: string; input: any }> = [];
+        const systems: string[] = [];
+        const { runtime, call, acme, ready, runs, execs, dataDir, lines, base } = await start({
+            hook: withPrepare(calls, repository),
+            harness: async ({ env, system }) => {
+                systems.push(system);
+                return `{"pages":1,"status":"pushed with ${env.GITHUB_TOKEN ?? 'none'}"}`;
+            },
+        });
+        await ready(workflow({ hooks: hooksWithPrepare }));
+        const launched = (await call('POST', '/v1/run', { key: acme, body: { kind: 'workflow', name: 'cms/issues', input: {} } })).json;
+        expect(launched.launched).toHaveLength(1);
+        const [run] = await until(runs, (list) => list[0]?.status === 'ok');
+        await until(() => applies(calls).length, (count) => count === 1);
+        await runtime.workflows.idle();
+        expect(calls.find((item) => item.hook === 'prepare')!.input).toMatchObject({ hook: 'prepare', trigger: 'manual', object: { key: 'acme/site#12' }, agent: 'cms/writer', command: 'work', step: 1 });
+        // The repository cloned at its branch, the token in a variable; the variables in the environment of the harness.
+        const clone = execs.find((item) => item.script.includes('git clone'))!;
+        expect(clone.env).toMatchObject({ RUNNER_REPO_URL: 'https://github.com/acme/shop.git', RUNNER_REPO_REF: 'playbook', GITHUB_TOKEN: GH_TOKEN });
+        expect(clone.script).not.toContain(GH_TOKEN);
+        const message = execs.find((item) => !item.script.includes('git clone'))!;
+        expect(message.env).toMatchObject({ GITHUB_TOKEN: GH_TOKEN, GITHUB_REPOSITORY: 'acme/shop' });
+        expect(message.script).toContain('--allowedTools mcp__tools Bash Edit Write NotebookEdit');
+        expect(message.script).not.toContain('--disallowedTools');
+        expect(systems[0]).toContain('repository cloned in your working folder');
+        expect(systems[0]).not.toContain('no other way');
+        // What the agent printed of its secret arrives masked: its result, its events, apply; nothing kept or logged.
+        expect(run.result.output).toEqual({ pages: 1, status: 'pushed with ***' });
+        const events = await (await fetch(`${base}/v1/runs/${run.runId}/events`, { headers: { authorization: `Bearer ${acme}` } })).text();
+        expect(events).toContain('pushed with ***');
+        expect(events).not.toContain(GH_TOKEN);
+        expect(applies(calls)[0]!.input.run.output.status).toBe('pushed with ***');
+        expect(JSON.stringify(lines)).not.toContain(GH_TOKEN);
+        expect(filesOf(dataDir).some((text) => text.includes(GH_TOKEN))).toBe(false);
+        // AC2: a run the app asks: no clone, no variables, the rules of 2.9.
+        const before = execs.length;
+        const asked = (await call('POST', '/v1/run?wait=10', { key: acme, body: { kind: 'agent', name: 'cms/reviewer', input: { issue: '#1' }, options: { writes: 'auto' } } })).json;
+        expect(asked).toMatchObject({ status: 'ok', output: { status: 'pushed with none' } });
+        const plain = execs.slice(before);
+        expect(plain.some((item) => item.script.includes('git clone'))).toBe(false);
+        expect(plain[0]!.script).toContain('--disallowedTools Bash');
+        expect(plain[0]!.env.GITHUB_TOKEN).toBeUndefined();
+        expect(systems[1]).toContain('no other way to reach anything outside');
+    });
+
+    it('AC1: a clone that fails ends the run as an error, and the object goes to onError', async () => {
+        const calls: Array<{ hook: string; input: any }> = [];
+        const { runtime, call, acme, ready, runs } = await start({ hook: withPrepare(calls, repository), clone: () => 128 });
+        await ready(workflow({ hooks: hooksWithPrepare }));
+        await call('POST', '/v1/run', { key: acme, body: { kind: 'workflow', name: 'cms/issues', input: {} } });
+        const [run] = await until(runs, (list) => list[0]?.status === 'error');
+        expect(run.result.error).toBe('clone-failed');
+        await until(() => applies(calls).length, (count) => count === 1);
+        await runtime.workflows.idle();
+        expect(applies(calls)[0]!.input).toMatchObject({ run: { status: 'error', error: 'clone-failed' }, onError: 'status:blocked' });
+    });
+
+    it('AC3: a prepare that fails launches no run, and apply gets onError', async () => {
+        const calls: Array<{ hook: string; input: any }> = [];
+        const { runtime, call, acme, ready, runs, dataDir } = await start({ hook: withPrepare(calls, () => ({ repository: { url: 'ssh://git@github.com/acme/shop.git' } })) });
+        await ready(workflow({ hooks: hooksWithPrepare }));
+        const launched = (await call('POST', '/v1/run', { key: acme, body: { kind: 'workflow', name: 'cms/issues', input: {} } })).json;
+        expect(launched).toEqual({ launched: [], skipped: [{ key: 'acme/site#12', reason: 'prepare-failed' }] });
+        await runtime.workflows.idle();
+        expect(await runs()).toEqual([]);
+        expect(applies(calls)[0]!.input).toMatchObject({ object: { key: 'acme/site#12' }, run: { status: 'error', error: 'prepare-failed' }, onError: 'status:blocked', failures: 1 });
+        expect(JSON.parse(readFileSync(join(dataDir, 'tenants', 'acme', 'data', 'cms', 'issues', 'claims.json'), 'utf8'))).toEqual({});
+    });
+
+    it('AC4: with maxPerGroup 1 the second object of a group waits, and starts once the first is released; other groups start together', async () => {
+        let release: () => void = () => undefined;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        let selects = 0;
+        const item = (key: string, group: string) => ({ key, group, state: ['needs:writer'], input: { issue: key } });
+        const calls: Array<{ hook: string; input: any }> = [];
+        const { runtime, call, acme, ready, runs } = await start({
+            hook: github(calls, () => (++selects === 1 ? [item('acme/site#1', 'acme/site'), item('acme/site#2', 'acme/site'), item('acme/other#1', 'acme/other')] : [item('acme/site#2', 'acme/site')])),
+            harness: async () => { await gate; return '{"pages":1}'; },
+        });
+        await ready(workflow({ rules: { onError: 'status:blocked', maxPerGroup: 1 } }));
+        const first = (await call('POST', '/v1/run', { key: acme, body: { kind: 'workflow', name: 'cms/issues', input: {} } })).json;
+        expect(first.launched.map((entry: any) => entry.key)).toEqual(['acme/site#1', 'acme/other#1']);
+        expect(first.skipped).toEqual([{ key: 'acme/site#2', reason: 'group' }]);
+        release();
+        await until(runs, (list) => list.length === 2 && list.every((run) => run.status === 'ok'));
+        await until(() => applies(calls).length, (count) => count === 2);
+        await runtime.workflows.idle();
+        const second = (await call('POST', '/v1/run', { key: acme, body: { kind: 'workflow', name: 'cms/issues', input: {} } })).json;
+        expect(second).toEqual({ launched: [{ key: 'acme/site#2', runId: expect.any(String), agent: 'cms/writer', command: 'work' }], skipped: [] });
+        await until(runs, (list) => list.length === 3 && list.every((run) => run.status === 'ok'));
+        await runtime.workflows.idle();
+    });
+
+    it('AC5: with failuresToError 3 two failures release the object without apply, the third applies onError, a success in between starts again', async () => {
+        const outcomes = ['bad', 'bad', 'ok', 'bad', 'bad', 'bad'];
+        let turn = 0;
+        const calls: Array<{ hook: string; input: any }> = [];
+        const { runtime, call, acme, ready, runs, dataDir } = await start({ hook: github(calls), harness: async () => (outcomes[turn++] === 'ok' ? '{"pages":1}' : 'no JSON here') });
+        await ready(workflow({ rules: { onError: 'status:blocked', failuresToError: 3 } }));
+        const failures = () => JSON.parse(readFileSync(join(dataDir, 'tenants', 'acme', 'data', 'cms', 'issues', 'failures.json'), 'utf8'));
+        const once = async (count: number) => {
+            const launched = (await call('POST', '/v1/run', { key: acme, body: { kind: 'workflow', name: 'cms/issues', input: {} } })).json;
+            expect(launched.launched).toHaveLength(1);
+            await until(runs, (list) => list.length === count && list.every((run) => run.status === 'ok' || run.status === 'error'));
+            await until(() => applies(calls).length + (failures()['acme/site#12'] ?? 0), () => true, 50);
+            await runtime.workflows.idle();
+        };
+        await once(1);
+        await once(2);
+        expect(applies(calls)).toHaveLength(0);
+        expect(failures()).toEqual({ 'acme/site#12': 2 });
+        await once(3);
+        expect(applies(calls).map((item) => item.input.run.status)).toEqual(['ok']);
+        expect(failures()).toEqual({});
+        await once(4);
+        await once(5);
+        expect(applies(calls)).toHaveLength(1);
+        await once(6);
+        expect(applies(calls)).toHaveLength(2);
+        expect(applies(calls)[1]!.input).toMatchObject({ run: { status: 'error', error: 'invalid-output' }, onError: 'status:blocked', failures: 3 });
+        expect(failures()).toEqual({});
+    });
+
+    it('AC6: a run past rules.runMinutes is stopped and counts as failed', async () => {
+        const calls: Array<{ hook: string; input: any }> = [];
+        const { runtime, call, acme, ready, runs } = await start({ hook: github(calls), minuteMs: 100, harness: async ({ stopped }) => { await stopped; return ''; } });
+        await ready(workflow({ rules: { onError: 'status:blocked', runMinutes: 1 } }));
+        await call('POST', '/v1/run', { key: acme, body: { kind: 'workflow', name: 'cms/issues', input: {} } });
+        const [run] = await until(runs, (list) => list[0]?.status === 'error');
+        expect(run.result).toMatchObject({ status: 'error', error: 'run-timeout' });
+        await until(() => applies(calls).length, (count) => count === 1);
+        await runtime.workflows.idle();
+        expect(applies(calls)[0]!.input).toMatchObject({ run: { status: 'error', error: 'run-timeout' }, onError: 'status:blocked' });
+    });
+
+    it('AC7: the model and effort select gives an object reach its run', async () => {
+        const calls: Array<{ hook: string; input: any }> = [];
+        const { runtime, call, acme, ready, runs, execs } = await start({
+            hook: github(calls, () => [{ key: 'acme/site#9', state: ['needs:writer'], input: { issue: '#9' }, options: { model: 'claude-opus-4-1', effort: 'high' } }]),
+        });
+        await ready();
+        await call('POST', '/v1/run', { key: acme, body: { kind: 'workflow', name: 'cms/issues', input: {} } });
+        await until(runs, (list) => list[0]?.status === 'ok');
+        await runtime.workflows.idle();
+        expect(execs[0]!.env).toMatchObject({ RUNNER_MODEL: 'claude-opus-4-1', RUNNER_EFFORT: 'high' });
     });
 });

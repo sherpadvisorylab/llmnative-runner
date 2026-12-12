@@ -4,6 +4,32 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.10.0] - 2026-12-12
+
+### Added
+- Workflows that prepare the container of their agent (runner #7, phase R4 of the runner by packages), for agents
+  that work like a developer: they clone a repository, change it, run its tests, push, use its command line.
+  - Hook `prepare` (optional): runs just before the agent of an object and answers `{ repository?, env?, secret? }`.
+    The runner clones the repository in the work area (its token read by a credential helper from the variable
+    `tokenEnv`: never in the address, `.git/config` or a log), puts the variables in the environment of the
+    harness, and lets the agent use its own commands (Bash, edits). A **declared exception** to "no secret in the
+    harness". What `prepare` answers is never kept; the values of `secret` are masked in the events, the result,
+    `apply` and the logs. `prepare` that fails: no run, `skipped: prepare-failed`, `apply` with `onError`. A clone
+    that fails: the run ends as `error: clone-failed`.
+  - `group` of an object of `select` and `rules.maxPerGroup`: an object whose group is full waits (`skipped: group`)
+    for the next event or time.
+  - `rules.failuresToError` (default 1, as before): failures in a row per object (`failures.json`); under it the
+    object is released without `apply`, at it `apply` gets `onError` and `failures`; a run that went well ends the
+    count.
+  - `rules.runMinutes`: a run of the workflow past it is stopped and ends as `error: run-timeout` (a failure).
+  - `options: { model, effort }` of an object reach its run.
+  - Client: `RunnerWorkflowManifest` with `hooks.prepare` and the new rules; `RunnerWorkflowLaunch` with the reasons
+    `group` and `prepare-failed`.
+
+### Unchanged
+- Without `prepare`, and for the chats and the runs an app asks, the container and the rules of the harness are those
+  of 2.9.
+
 ## [2.9.0] - 2026-12-11
 
 ### Added

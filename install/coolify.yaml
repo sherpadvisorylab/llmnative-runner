@@ -3,10 +3,10 @@
 # RUNNER_VERSION (2.6): the version of both images; Agentico sets it through the API of Coolify to update the runner.
 services:
   runner:
-    image: ghcr.io/sherpadvisorylab/llmnative-runner:${RUNNER_VERSION:-2.9.0}
+    image: ghcr.io/sherpadvisorylab/llmnative-runner:${RUNNER_VERSION:-2.10.0}
     restart: unless-stopped
     environment:
-      AGENT_IMAGE: ghcr.io/sherpadvisorylab/llmnative-runner-agent:${RUNNER_VERSION:-2.9.0}
+      AGENT_IMAGE: ghcr.io/sherpadvisorylab/llmnative-runner-agent:${RUNNER_VERSION:-2.10.0}
       PUBLIC_URL: ${SERVICE_FQDN_RUNNER_8080}
       MAX_CHATS: ${MAX_CHATS:-6}
     volumes:
