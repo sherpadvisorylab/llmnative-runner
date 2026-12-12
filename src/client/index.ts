@@ -141,10 +141,17 @@ export type RunnerNotification = {
     status: RunnerRunRecord['status']; origin: RunnerRunOrigin; at: string; result?: RunnerRun;
 };
 export type RunnerToolConfigView = { fields: Array<RunnerPackageConfigField & { given: boolean }>; missing: string[] };
+/** 2.11: a model of a run, on a provider. */
+export type RunnerRunModel = { provider: string; model: string; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' };
 export type RunnerRunRequest = {
     kind: Exclude<RunnerPackageKind, 'workflow'>; name: string; command?: string; input: Record<string, unknown>; context?: RunnerLaunchContext;
     options?: {
         provider?: string; model?: string; effort?: string; threshold?: number;
+        /**
+         * 2.11: the models of the run in order, first the preferred (1 to 10): the first whose provider is connected with
+         * credit; all of them out of credit, the run ends `no-credit` with `until`. It wins over `provider` and `model`.
+         */
+        models?: RunnerRunModel[];
         /** 2.8: the writes of its tools wait for a person (with `wait` or `async` only; there, so by default unless `false`). */
         holdWrites?: boolean;
         /**

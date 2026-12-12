@@ -425,7 +425,7 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
     function runScopeOf(scope: Scope, caller: Caller, request: IncomingMessage): RunScope {
         const tenant = runtime.tenant(scope.tenant)!;
         return {
-            tenant: scope.tenant, completions: tenant.completions, chats: tenant.chats, keys: runtime.accounts.keysFor(scope), exhausted: tenant.credit.exhausted, defaults: runtime.defaults.of(scope.tenant),
+            tenant: scope.tenant, completions: tenant.completions, chats: tenant.chats, keys: runtime.accounts.keysFor(scope), exhausted: tenant.credit.exhausted, resetOf: tenant.credit.resetOf, defaults: runtime.defaults.of(scope.tenant),
             who: { key: keyName(caller), ...(scope.user ? { user: scope.user } : {}), label: labelOf(request) },
         };
     }

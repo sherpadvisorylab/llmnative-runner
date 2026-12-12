@@ -27,7 +27,7 @@ afterEach(() => {
 });
 
 type Hook = (hook: string, input: any) => unknown;
-type Harness = (turn: { system: string; prompt: string; call: (name: string, input: unknown) => Promise<{ result?: unknown; isError?: boolean }>; env: Record<string, string>; stopped: Promise<void> }) => Promise<string>;
+type Harness = (turn: { system: string; prompt: string; call: (name: string, input: unknown) => Promise<{ result?: unknown; isError?: boolean }>; env: Record<string, string>; stopped: Promise<void> }) => Promise<string | { raw: string; code?: number }>;
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -95,6 +95,11 @@ async function start(options: { hook?: Hook; harness?: Harness; tool?: (spec: To
                 return response.json() as Promise<{ result?: unknown; isError?: boolean }>;
             };
             const text = await (options.harness ?? (async () => '{"pages":1}'))({ system: written.get(`${container}:system`) ?? '', prompt: written.get(`${container}:prompt`) ?? '', call, env, stopped });
+            // 2.11: what the harness printed as it is (opencode, a limit of the subscription).
+            if (typeof text === 'object') {
+                onOutput(text.raw);
+                return text.code ?? 0;
+            }
             onOutput(`${JSON.stringify({ type: 'result', result: text, usage: { input_tokens: 20, output_tokens: 6 } })}\n`);
             return 0;
         },
@@ -622,5 +627,83 @@ describe('workflows (2.10)', () => {
         await until(runs, (list) => list[0]?.status === 'ok');
         await runtime.workflows.idle();
         expect(execs[0]!.env).toMatchObject({ RUNNER_MODEL: 'claude-opus-4-1', RUNNER_EFFORT: 'high' });
+    });
+});
+
+// 2.11 (runner #8, phase R5): the models of a run in order, the credit in the workflows.
+describe('workflows (2.11)', () => {
+    const resets = Math.floor(Date.now() / 1000) + 3 * 3600;
+    /** Claude Code refused by the limit of its subscription, until `resets`. */
+    const outOfCredit = { raw: `${[
+        JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: resets, rateLimitType: 'seven_day' } }),
+        JSON.stringify({ type: 'result', is_error: true, result: 'Weekly limit reached', usage: { input_tokens: 3, output_tokens: 0 } }),
+    ].join('\n')}\n`, code: 1 };
+    const withModels = (calls: Array<{ hook: string; input: any }>, options: unknown) => github(calls, () => [{ key: 'acme/site#12', state: ['needs:writer'], input: { issue: '#12' }, options }]);
+    const applies = (calls: Array<{ hook: string; input: any }>) => calls.filter((item) => item.hook === 'apply');
+
+    it('AC1 and AC3: the first model on a provider connected with credit, its effort; none connected: no-provider; a list that is not one: invalid', async () => {
+        const calls: Array<{ hook: string; input: any }> = [];
+        let options: unknown = { models: [{ provider: 'openai', model: 'gpt-5' }, { provider: 'claude-code', model: 'opus', effort: 'high' }, { provider: 'claude-code', model: 'haiku' }] };
+        const { runtime, call, acme, ready, runs, execs } = await start({ hook: (hook, input) => withModels(calls, options)(hook, input) });
+        await ready();
+        const run = async () => (await call('POST', '/v1/run', { key: acme, body: { kind: 'workflow', name: 'cms/issues', input: {} } })).json;
+        expect((await run()).launched).toHaveLength(1);
+        const [done] = await until(runs, (list) => list[0]?.status === 'ok');
+        await runtime.workflows.idle();
+        expect(done.result.model).toBe('opus');
+        const message = execs.find((item) => !item.script.includes('git clone'))!;
+        expect(message.env).toMatchObject({ RUNNER_MODEL: 'opus', RUNNER_EFFORT: 'high' });
+
+        options = { models: [{ provider: 'openai', model: 'gpt-5' }] };
+        expect((await run()).launched).toHaveLength(1);
+        await until(() => applies(calls).length, (count) => count === 2);
+        await runtime.workflows.idle();
+        expect(applies(calls)[1]!.input.run).toMatchObject({ status: 'error', error: 'no-provider' });
+
+        for (const wrong of [{ models: [] }, { models: [{ provider: 'claude-code' }] }, { models: [{ provider: 'claude-code', model: 'opus', effort: 'huge' }] }]) {
+            options = wrong;
+            expect(await run()).toEqual({ launched: [], skipped: [{ key: 'acme/site#12', reason: 'invalid' }] });
+        }
+        // The request of a run takes them too, and refuses a list that is not one.
+        expect((await call('POST', '/v1/run?wait=10', { key: acme, body: { kind: 'agent', name: 'cms/reviewer', input: { issue: '#1' }, options: { models: [{ provider: 'claude-code', model: 'haiku' }] } } })).json).toMatchObject({ status: 'ok', model: 'haiku' });
+        expect((await call('POST', '/v1/run?wait=10', { key: acme, body: { kind: 'agent', name: 'cms/reviewer', input: { issue: '#1' }, options: { models: 'opus' } } })).status).toBe(400);
+    });
+
+    it('AC2, AC4 and AC5: out of credit is no failure; the object again at once on the next model with credit', async () => {
+        const calls: Array<{ hook: string; input: any }> = [];
+        const { runtime, call, acme, ready, runs, execs } = await start({
+            hook: withModels(calls, { models: [{ provider: 'claude-code', model: 'sonnet' }, { provider: 'opencode-go', model: 'kimi-k3' }] }),
+            harness: async ({ env }) => (env.RUNNER_MODEL === 'sonnet' ? outOfCredit : { raw: '{"pages":2}\n' }),
+        });
+        await call('POST', '/v1/accounts/opencode-go', { key: acme, body: { key: 'ocg-key-12345678' } });
+        await ready(workflow({ rules: { onError: 'status:blocked', failuresToError: 2 } }));
+        await call('POST', '/v1/run', { key: acme, body: { kind: 'workflow', name: 'cms/issues', input: {} } });
+        await until(() => applies(calls).length, (count) => count === 2);
+        await runtime.workflows.idle();
+        const [first, second] = applies(calls);
+        // AC2 and AC4: the run out of credit says until when; apply gets it without onError, not counted.
+        expect(first!.input.run).toMatchObject({ status: 'no-credit', until: new Date(resets * 1000).toISOString() });
+        expect(first!.input.onError).toBeUndefined();
+        expect(first!.input.failures).toBeUndefined();
+        // AC5: select again at once for the object, then the next model.
+        const selects = calls.filter((item) => item.hook === 'select');
+        expect(selects[1]!.input.event).toMatchObject({ type: 'credit', object: 'acme/site#12', agent: 'writer' });
+        expect(selects[1]!.input.step).toBe(2);
+        expect(second!.input.run).toMatchObject({ status: 'ok', output: { pages: 2 } });
+        expect(execs.filter((item) => !item.script.includes('git clone')).map((item) => item.env.RUNNER_MODEL)).toEqual(['sonnet', 'opencode-go/kimi-k3']);
+        expect((await runs()).map((run) => run.status).sort()).toEqual(['no-credit', 'ok']);
+    });
+
+    it('AC5: no other model with credit, the object waits for the next event', async () => {
+        const calls: Array<{ hook: string; input: any }> = [];
+        const { runtime, call, acme, ready } = await start({ hook: withModels(calls, { models: [{ provider: 'claude-code', model: 'sonnet' }] }), harness: async () => outOfCredit });
+        await ready();
+        await call('POST', '/v1/run', { key: acme, body: { kind: 'workflow', name: 'cms/issues', input: {} } });
+        await until(() => applies(calls).length, (count) => count === 1);
+        await runtime.workflows.idle();
+        await wait(100);
+        expect(calls.filter((item) => item.hook === 'select')).toHaveLength(1);
+        expect(applies(calls)[0]!.input.run.status).toBe('no-credit');
+        expect(applies(calls)[0]!.input.onError).toBeUndefined();
     });
 });

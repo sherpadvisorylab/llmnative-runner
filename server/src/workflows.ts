@@ -25,7 +25,8 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import { dirname, join } from 'node:path';
 import { cronMatches, isTimeZone, parseCron, partsIn } from './cron.ts';
 import { FULL_NAME, PackageStore, type ActivePackages, type PackageSnapshot, type TenantPackages, type WorkflowManifest, type WorkflowTrigger } from './packages.ts';
-import type { PackageRunner, PreparedContainer, RunResult, RunScope } from './run.ts';
+import { runModelsOf, type PackageRunner, type PreparedContainer, type RunModel, type RunResult, type RunScope } from './run.ts';
+import { offerOf } from './completions.ts';
 import { RunService, type RunOrigin, type RunRecord } from './runs.ts';
 
 export const WEBHOOK_ID = /^wh_[A-Za-z0-9_-]{20,64}$/;
@@ -83,7 +84,8 @@ type Snapshot = PackageSnapshot & { manifest: WorkflowManifest };
  */
 export type WorkflowObject = {
     key: string; state?: string | string[]; input: Record<string, unknown>; route?: { agent: string; command?: string }; priority?: number;
-    group?: string; options?: { model?: string; effort?: string };
+    /** 2.11: `provider` and `models` too, as in the request of a run. */
+    group?: string; options?: { provider?: string; model?: string; effort?: string; models?: RunModel[] };
 };
 
 /** A step under way, kept until `apply` has run. */
@@ -516,7 +518,15 @@ export class Workflows {
             const route = object(item.route) && typeof item.route.agent === 'string' ? { agent: item.route.agent, ...(typeof item.route.command === 'string' ? { command: item.route.command } : {}) } : undefined;
             const state = typeof item.state === 'string' || (Array.isArray(item.state) && item.state.every((value) => typeof value === 'string')) ? item.state as string | string[] : undefined;
             const group = typeof item.group === 'string' && item.group && item.group.length <= OBJECT_KEY_MAX ? item.group : undefined;
+            // 2.11: the models in order of the object; a list that is not one makes it invalid.
+            const models = object(item.options) ? runModelsOf(item.options.models) : undefined;
+            if (models === null) {
+                done.skipped.push({ key: item.key, reason: 'invalid' });
+                continue;
+            }
             const options = object(item.options) ? {
+                ...(typeof item.options.provider === 'string' && /^[a-z][a-z0-9-]{0,39}$/.test(item.options.provider) ? { provider: item.options.provider } : {}),
+                ...(models ? { models } : {}),
                 ...(typeof item.options.model === 'string' && item.options.model && item.options.model.length <= 120 ? { model: item.options.model } : {}),
                 ...(typeof item.options.effort === 'string' && EFFORTS.includes(item.options.effort) ? { effort: item.options.effort } : {}),
             } : {};
@@ -721,10 +731,12 @@ export class Workflows {
     private async applyStep(step: Step, result: RunResult): Promise<void> {
         const { tenant, workflow } = step;
         const snapshot = this.snapshot(workflow);
-        const failed = result.status !== 'ok' && result.status !== 'below-threshold';
+        // 2.11: out of credit is no failure: not counted, `apply` told without `onError`, the object released.
+        const noCredit = result.status === 'no-credit';
+        const failed = result.status !== 'ok' && result.status !== 'below-threshold' && !noCredit;
         // 2.10: under `rules.failuresToError` failures in a row the object is released as it is, to be tried again at
         // the next event; at that many `apply` gets `onError`, and the count starts again. A run that went well ends it.
-        const failures = this.countFailure(tenant, workflow, step.object.key, failed);
+        const failures = noCredit ? 0 : this.countFailure(tenant, workflow, step.object.key, failed);
         const threshold = snapshot?.manifest.rules.failuresToError ?? 1;
         if (failed && failures < threshold) {
             rmSync(this.stepFile(tenant, workflow, step.runId), { force: true });
@@ -737,7 +749,7 @@ export class Workflows {
             if (snapshot?.manifest.hooks.apply) {
                 const applied = await this.deps.runner.hook(tenant, snapshot, 'apply', {
                     hook: 'apply', trigger: step.trigger, event: step.event, object: step.object, agent: step.agent, ...(step.command ? { command: step.command } : {}), step: step.step,
-                    run: { runId: result.runId, status: result.status, ...(result.output !== undefined ? { output: result.output } : {}), ...(result.error ? { error: result.error } : {}), ...(result.writes ? { writes: result.writes } : {}) },
+                    run: { runId: result.runId, status: result.status, ...(result.output !== undefined ? { output: result.output } : {}), ...(result.error ? { error: result.error } : {}), ...(result.writes ? { writes: result.writes } : {}), ...(result.until ? { until: result.until } : {}) },
                     ...(failed && snapshot.manifest.rules.onError ? { onError: snapshot.manifest.rules.onError } : {}),
                     ...(failed ? { failures } : {}),
                     state: this.state(tenant, workflow),
@@ -749,8 +761,16 @@ export class Workflows {
             rmSync(this.stepFile(tenant, workflow, step.runId), { force: true });
             this.release(tenant, workflow, step.object.key, step.runId);
         }
-        // A source without events: the next step from the handoff of the agent, up to `maxSteps`.
         const manifest = snapshot?.manifest;
+        // 2.11: out of credit, another of its models with credit: the object again at once, as a chain, up to `maxSteps`.
+        if (noCredit && manifest && step.step < manifest.rules.maxSteps && this.hasCredit(tenant, workflow, step.object.options?.models)) {
+            this.deps.log('workflow run out of credit, launched again', { tenant, workflow, object: step.object.key });
+            const route = step.agent.includes('/') ? step.agent.split('/').slice(1).join('/') : step.agent;
+            await this.launch(tenant, workflow, step.trigger, { type: 'credit', object: step.object.key, agent: route, ...(result.until ? { until: result.until } : {}) }, { key: step.object.key, agent: route, step: step.step + 1 })
+                .catch((error: Error) => this.deps.log('workflow launch after credit failed', { tenant, workflow, error: error.message }));
+            return;
+        }
+        // A source without events: the next step from the handoff of the agent, up to `maxSteps`.
         if (!manifest?.rules.chain || failed || !manifest.handoff || !object(result.output)) return;
         const next = result.output[manifest.handoff.to];
         if (typeof next !== 'string' || !next) return;
@@ -762,6 +782,14 @@ export class Workflows {
             type: 'chain', object: step.object.key, agent: next, output: result.output,
             ...(manifest.handoff.status && result.output[manifest.handoff.status] !== undefined ? { status: result.output[manifest.handoff.status] } : {}),
         }, { key: step.object.key, agent: next, step: step.step + 1 }).catch((error: Error) => this.deps.log('workflow chain failed', { tenant, workflow, error: error.message }));
+    }
+
+    /** 2.11: whether one of the models of an object is on a provider of the tenant with an account with credit. */
+    private hasCredit(tenant: string, workflow: string, models: RunModel[] | undefined): boolean {
+        if (!models?.length) return false;
+        const scope = this.deps.scopeOf(tenant, workflow);
+        if (!scope) return false;
+        return offerOf(scope.keys, scope.exhausted).some((provider) => provider.available > 0 && models.some((item) => item.provider === provider.id));
     }
 
     // ── what the app hears ────────────────────────────────────────────────────────────────────────────────

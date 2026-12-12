@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.11.0] - 2026-12-12
+
+### Added
+- The models of a run in order (runner #8, phase R5 of the runner by packages): `options.models`, 1 to 10
+  `{ provider, model, effort? }`, first the preferred, in `POST /v1/run` and in the `options` of an object of
+  `select`. The runner takes the first whose provider is connected with an account with credit; with all of those
+  connected out of credit, the first connected (the run ends `no-credit` with `until`); with none connected,
+  `no-provider`. It wins over `provider` and `model`; the `effort` of a model over `options.effort`. An object
+  of `select` may give `options.provider` too. A list that is not one: `400`, or the object skipped as `invalid`.
+- A run of an agent harness out of credit says `until`: the first moment an account of its provider may have some
+  again.
+- Workflows: a run `no-credit` is no failure. It is not counted for `rules.failuresToError` (the count stays as it
+  was), `apply` gets `run: { status: "no-credit", until }` without `onError` and `failures`, and the object is
+  released. When another of its `options.models` has credit, the object starts again at once: `select` gets
+  `{ type: "credit", object, agent, until }`, as a chain (`step` + 1, up to `rules.maxSteps`). A run refused at once
+  starts nothing again.
+- Client: `RunnerRunModel` and `options.models` of `RunnerRunRequest`.
+
 ## [2.10.0] - 2026-12-12
 
 ### Added

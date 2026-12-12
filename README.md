@@ -117,6 +117,11 @@ organization switches a workflow on with its agents, tools and configuration (`s
 hand. The app that owns a workflow hears of its runs at its address (`setNotify({ url })`: a POST signed with HMAC,
 tried again) and catches up with `runs({ origin: 'workflow', since })`. Settings: `WEBHOOKS_PER_MINUTE` (60).
 
+**2.11: models in order, credit in the workflows.** A run (and an object of `select`) may name its models in order,
+`options.models: [{ provider, model, effort? }]`: the runner takes the first on a provider connected with credit. In a
+workflow a run out of credit is no failure: `apply` hears it with `until`, and the object starts again at once on the
+next of its models that has credit.
+
 **2.10: agents that work like a developer.** A fourth hook, `prepare`, runs just before the agent of an object and
 gives its container a repository and variables:
 

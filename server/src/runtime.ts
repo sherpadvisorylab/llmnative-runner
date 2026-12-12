@@ -128,7 +128,7 @@ export class Runtime {
         const runtime = this.tenant(tenant);
         if (!runtime) return undefined;
         const scope = { tenant, ...(who.user ? { user: who.user } : {}) };
-        return { tenant, completions: runtime.completions, chats: runtime.chats, keys: this.accounts.keysFor(scope), exhausted: runtime.credit.exhausted, defaults: this.defaults.of(tenant), who };
+        return { tenant, completions: runtime.completions, chats: runtime.chats, keys: this.accounts.keysFor(scope), exhausted: runtime.credit.exhausted, resetOf: runtime.credit.resetOf, defaults: this.defaults.of(tenant), who };
     }
 
     get config() {

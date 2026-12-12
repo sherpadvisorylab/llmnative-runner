@@ -13,7 +13,29 @@ import { PACKAGE_KINDS, PackageError, PackageStore, FULL_NAME, type AgentManifes
 import { validate } from './schema.ts';
 import { writeTar } from './tar.ts';
 import { OPENCODE_GO } from './accounts.ts';
-import { CLAUDE_CODE } from './providers.ts';
+import { CLAUDE_CODE, accountKey, connectedAccounts } from './providers.ts';
+
+/** 2.11: a model of a run, on a provider: `options.models` names them in order, first the preferred. */
+export type RunModel = { provider: string; model: string; effort?: string };
+/** 2.11: the most models a run may name. */
+export const RUN_MODELS_MAX = 10;
+const RUN_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/** 2.11: `options.models` as given: undefined when there is none, null when it is not a list of models. */
+export function runModelsOf(value: unknown): RunModel[] | null | undefined {
+    if (value === undefined) return undefined;
+    if (!Array.isArray(value) || !value.length || value.length > RUN_MODELS_MAX) return null;
+    const models: RunModel[] = [];
+    for (const item of value) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+        const { provider, model, effort } = item as Record<string, unknown>;
+        if (typeof provider !== 'string' || !/^[a-z][a-z0-9-]{0,39}$/.test(provider)) return null;
+        if (typeof model !== 'string' || !model || model.length > 120) return null;
+        if (effort !== undefined && (typeof effort !== 'string' || !RUN_EFFORTS.includes(effort))) return null;
+        models.push({ provider, model, ...(typeof effort === 'string' ? { effort } : {}) });
+    }
+    return models;
+}
 
 export type RunRequest = {
     kind: PackageKind;
@@ -21,7 +43,8 @@ export type RunRequest = {
     command?: string;
     input: Record<string, unknown>;
     context?: LaunchContext;
-    options?: { provider?: string; model?: string; effort?: string; threshold?: number };
+    /** 2.11: `models`, in order: the first whose provider is connected with credit (it wins over `provider` and `model`). */
+    options?: { provider?: string; model?: string; effort?: string; threshold?: number; models?: RunModel[] };
 };
 
 /** 2.8: `needs-approval` (writes held for a person) and `cancelled` too. */
@@ -195,6 +218,8 @@ export type RunScope = {
     completions: ServerCompletions;
     keys: Keys;
     exhausted: (key: string) => boolean;
+    /** 2.11: when an account out of credit may have some again. */
+    resetOf?: (key: string) => number | undefined;
     defaults: TenantDefaults;
     who: { key: string; user?: string; label?: { app?: string; project?: string } };
     /** 2.8: the chats of the tenant, where an agent "harness" works. */
@@ -250,6 +275,8 @@ export function runRequestOf(body: Record<string, unknown>): RunRequest | null {
     const options = body.options;
     if (options !== undefined && (!options || typeof options !== 'object' || Array.isArray(options))) return null;
     const given = (options ?? {}) as Record<string, unknown>;
+    const models = runModelsOf(given.models);
+    if (models === null) return null;
     return {
         kind: body.kind as PackageKind,
         name: body.name,
@@ -260,8 +287,16 @@ export function runRequestOf(body: Record<string, unknown>): RunRequest | null {
             ...(typeof given.model === 'string' ? { model: given.model } : {}),
             ...(typeof given.effort === 'string' ? { effort: given.effort } : {}),
             ...(typeof given.threshold === 'number' ? { threshold: given.threshold } : {}),
+            ...(models ? { models } : {}),
         },
     };
+}
+
+/** 2.11: the first moment an account of a provider may have credit again (none known: undefined). */
+export function creditUntil(scope: Pick<RunScope, 'keys' | 'resetOf'>, provider: string): string | undefined {
+    const accounts = connectedAccounts(scope.keys.env, scope.keys.accounts)[provider] ?? [];
+    const resets = accounts.map((account) => scope.resetOf?.(accountKey(provider, account))).filter((until): until is number => typeof until === 'number');
+    return resets.length ? new Date(Math.min(...resets)).toISOString() : undefined;
 }
 
 /** An agent "harness" waiting for the person on its writes: its chat kept open to tell it what became of them. */
@@ -418,6 +453,16 @@ export class PackageRunner {
     /** The provider, model and effort of an agent: those asked, then the manifest's, then the tenant's, then what has credit. */
     private modelOf(manifest: AgentManifest, request: RunRequest, scope: RunScope): { provider: CompletionProvider; model: string; effort?: string } {
         const offer = offerOf(scope.keys, scope.exhausted);
+        // 2.11: the models in order: the first connected with credit; all connected out of it, the first connected (its
+        // run ends `no-credit`, with when it may run again).
+        const models = request.options?.models;
+        if (models?.length) {
+            const connected = models.filter((item) => offer.some((provider) => provider.id === item.provider && provider.accounts > 0));
+            if (!connected.length) throw new PackageError('no-provider', 409);
+            const chosen = connected.find((item) => offer.some((provider) => provider.id === item.provider && provider.available > 0)) ?? connected[0]!;
+            const effort = chosen.effort ?? request.options?.effort;
+            return { provider: chosen.provider as CompletionProvider, model: chosen.model, ...(effort ? { effort } : {}) };
+        }
         const provider = (request.options?.provider ?? manifest.defaults.provider ?? offer.find((item) => item.available > 0)?.id) as CompletionProvider | undefined;
         if (!provider || !offer.some((item) => item.id === provider)) throw new PackageError('no-provider', 409);
         const ownDefault = manifest.defaults.provider === undefined || manifest.defaults.provider === provider;
@@ -568,7 +613,10 @@ export class PackageRunner {
                 ...(system ? { system } : {}),
             });
         } catch (error) {
-            if (error instanceof ChatError && error.message === 'no-credit') return { runId, status: 'no-credit' };
+            if (error instanceof ChatError && error.message === 'no-credit') {
+                const until = creditUntil(open.scope, open.model.provider);
+                return { runId, status: 'no-credit', ...(until ? { until } : {}) };
+            }
             if (error instanceof ChatError && error.message === 'no-provider') throw new PackageError('no-provider', 409);
             return { runId, status: 'error', error: 'failed' };
         } finally {
@@ -577,7 +625,10 @@ export class PackageRunner {
         }
         const said = { ...(outcome?.usage ? { usage: outcome.usage } : {}), ...(outcome?.paidBy ? { paidBy: outcome.paidBy } : {}), ...(outcome?.model ? { model: outcome.model } : {}) };
         if (hooks.cancelled?.()) return { runId, status: 'cancelled', ...said };
-        if (outcome?.status === 'no-credit') return { runId, status: 'no-credit', ...(outcome.until ? { until: outcome.until } : {}), ...said };
+        if (outcome?.status === 'no-credit') {
+            const until = outcome.until ?? creditUntil(open.scope, open.model.provider);
+            return { runId, status: 'no-credit', ...(until ? { until } : {}), ...said };
+        }
         if (failure !== undefined || outcome?.status === 'failed') return { runId, status: 'error', error: failure === 'silent' ? 'timeout' : 'failed', ...said };
         return this.finish(runId, last, open.command, open.threshold, said);
     }
