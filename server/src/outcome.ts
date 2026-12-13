@@ -42,6 +42,12 @@ export type HarnessSignals = {
     errorMessage?: string;
     /** opencode: the text of its answer, part by part. */
     text?: string;
+    /**
+     * 2.13.1: the last thing the harness said it did: a step of the model started (`model`), a command running
+     * (`running`, Claude Code says it as it starts) or ended (`ran`, opencode says it once ended), a step ended. Said when
+     * a harness silent too long is stopped: what it was doing.
+     */
+    last?: { what: 'model' | 'running' | 'ran' | 'step-end'; label?: string };
 };
 
 const finite = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : 0);

@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.13.1] - 2026-12-13
+
+### Fixed
+- The commands of an opencode agent are steps of its run (and of its chat), as those of Claude Code: opencode says
+  each once it ended, the command by its first line, anything like a token masked. Before, a run of opencode kept only
+  its text, and what it did could not be read.
+- A harness stopped as silent says what it was doing last: the run ends `timeout` with `problems`
+  (`silent for 10 minutes waiting for the model`, `… running <command>`, `… after <command> ended`); the log line
+  `chat answered` has `silentAfter`, the error of a chat `after`. opencode does not say its retries towards a provider:
+  waiting for the model covers them.
+
 ## [2.13.0] - 2026-12-13
 
 ### Added

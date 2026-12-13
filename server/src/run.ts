@@ -4,7 +4,7 @@
 // manifest. The log says who ran what and how it went, never the input, the output or a secret.
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { CHAT_LABEL, ChatError, CHAT_WORK_DIR, type ChatEvent, type Keys, type ServerChats } from './chats.ts';
+import { CHAT_LABEL, CHAT_SILENCE_MS, ChatError, CHAT_WORK_DIR, silentAfter, type ChatEvent, type Keys, type ServerChats } from './chats.ts';
 import { CLAUDE_CODE_MODELS, CompletionError, OPENCODE_GO_MODELS, offerOf, type CompletionProvider, type ServerCompletions } from './completions.ts';
 import type { TenantDefaults } from './defaults.ts';
 import type { LaunchContext } from './launch.ts';
@@ -606,6 +606,7 @@ export class PackageRunner {
         let last = '';
         let outcome: RunOutcome | undefined;
         let failure: string | undefined;
+        let after: string | undefined;
         const calls: Array<Promise<void>> = [];
         const emit = (event: ChatEvent) => {
             if (event.type === 'text') {
@@ -622,6 +623,7 @@ export class PackageRunner {
             } else if (event.type === 'error') {
                 outcome = event.outcome;
                 failure = event.message;
+                after = event.after;
             }
         };
         const cancelWatch = hooks.cancelled ? setInterval(() => { if (hooks.cancelled?.()) void open.chats.stop(open.chatId); }, 1000) : undefined;
@@ -647,7 +649,9 @@ export class PackageRunner {
             const until = outcome.until ?? creditUntil(open.scope, open.model.provider);
             return { runId, status: 'no-credit', ...(until ? { until } : {}), ...said };
         }
-        if (failure !== undefined || outcome?.status === 'failed') return { runId, status: 'error', error: failure === 'silent' ? 'timeout' : 'failed', ...said };
+        // 2.13.1: silent too long, what it was doing last (minutes: CHAT_SILENCE_MS).
+        if (failure === 'silent') return { runId, status: 'error', error: 'timeout', problems: [`silent for ${CHAT_SILENCE_MS / 60_000} minutes ${after ?? silentAfter(undefined)}`], ...said };
+        if (failure !== undefined || outcome?.status === 'failed') return { runId, status: 'error', error: 'failed', ...said };
         return this.finish(runId, last, open.command, open.threshold, said);
     }
 

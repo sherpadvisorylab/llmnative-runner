@@ -1,7 +1,7 @@
 // 3.0 (runner #3): the outcome of a run, read from what the harnesses say in a structured way.
 import { describe, expect, it } from 'vitest';
 import { creditOf, paidByOf, readClaudeEvent, readOpencodeEvent, readSignals, type HarnessSignals } from '../../../server/src/outcome.ts';
-import { chatReader } from '../../../server/src/chats.ts';
+import { chatReader, silentAfter } from '../../../server/src/chats.ts';
 
 const NOW = Date.UTC(2026, 11, 3, 12);
 const lines = (...events: unknown[]) => events.map((event) => JSON.stringify(event)).join('\n');
@@ -98,6 +98,24 @@ describe('opencode', () => {
         broken.push(`${lines({ type: 'error', error: { name: 'UnknownError', data: { message: 'Unexpected server error.' } } })}\n`);
         broken.end(1, '');
         expect(failed).toEqual([{ type: 'error', message: 'Unexpected server error.' }]);
+    });
+
+    it('2.13.1: its commands as steps, said once ended, the command by its first line and no token; what it did last kept', () => {
+        const events: unknown[] = [];
+        const reader = chatReader('opencode', (event) => events.push(event));
+        const token = 'ghs_' + 'a'.repeat(36);
+        reader.push(`${lines(
+            { type: 'step_start', part: { type: 'step-start' } },
+            { type: 'tool_use', part: { type: 'tool', tool: 'bash', callID: 'c1', state: { status: 'completed', input: { command: `node .playbook/playbook.mjs pr 5 --token ${token}\nsecond line` } } } },
+        )}\n`);
+        expect(events).toEqual([
+            { type: 'step', id: 'c1', label: 'bash node .playbook/playbook.mjs pr 5 --token ***', status: 'running' },
+            { type: 'step', id: 'c1', label: '', status: 'done' },
+        ]);
+        expect(silentAfter(reader.signals.last)).toBe('after bash node .playbook/playbook.mjs pr 5 --token *** ended (then nothing: the model, or a command that says nothing until it ends)');
+        reader.push(`${lines({ type: 'step_finish', part: { type: 'step-finish', tokens: {} } }, { type: 'step_start', part: { type: 'step-start' } })}\n`);
+        expect(silentAfter(reader.signals.last)).toBe('waiting for the model (a step started, nothing came back)');
+        expect(silentAfter(undefined)).toBe('before it said anything');
     });
 
     it('an older opencode without JSON: its plain text, as before', () => {

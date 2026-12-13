@@ -30,7 +30,8 @@ export type ChatEvent =
     | { type: 'step'; id: string; label: string; status: 'running' | 'done' }
     /** `outcome` (3.0): how the message ended, its tokens, the account that paid, the model. */
     | { type: 'done'; outcome?: RunOutcome }
-    | { type: 'error'; message: string; outcome?: RunOutcome }
+    /** `after` (2.13.1): for a harness stopped as silent, what it was doing last. */
+    | { type: 'error'; message: string; outcome?: RunOutcome; after?: string }
     | { type: 'tool-call'; id: string; name: string; input: Record<string, unknown> };
 
 /**
@@ -219,9 +220,20 @@ const ESCAPES = /\u001b\][^\u0007]*\u0007|\u001b\[[0-?]*[ -/]*[@-~]|\u001b[()][0
 
 /** What a tool did, in a few words: its name and what it was given. */
 const toolLabel = (name: string, input: Record<string, unknown> | undefined) => {
-    const detail = input?.file_path ?? input?.path ?? input?.pattern ?? input?.url ?? input?.query ?? '';
+    // 2.13.1: a command by its first line, anything like a token masked.
+    const command = typeof input?.command === 'string' ? input.command.split('\n')[0]!.replace(/sk-ant\S*|[A-Za-z0-9_\-]{32,}/g, '***') : '';
+    const detail = input?.file_path ?? input?.path ?? input?.pattern ?? input?.url ?? input?.query ?? command;
     return `${name}${detail ? ` ${String(detail)}` : ''}`.slice(0, 200);
 };
+
+/** 2.13.1: what a harness stopped as silent was doing last, for its error and the log. */
+export function silentAfter(last: HarnessSignals['last']): string {
+    if (!last) return 'before it said anything';
+    if (last.what === 'model') return 'waiting for the model (a step started, nothing came back)';
+    if (last.what === 'running') return `running ${last.label}`;
+    if (last.what === 'ran') return `after ${last.label} ended (then nothing: the model, or a command that says nothing until it ends)`;
+    return 'after the end of a step';
+}
 
 /**
  * Reads the output of a harness as events for the client: the stream-json of Claude Code (its text as it is
@@ -257,7 +269,17 @@ export function chatReader(engine: 'claude-code' | 'opencode', emit: (event: Cha
             if (event && typeof event.type === 'string') {
                 const before = signals.text?.length ?? 0;
                 readOpencodeEvent(event, signals);
-                if (event.type === 'text' && signals.text && signals.text.length > before) {
+                if (event.type === 'step_start') signals.last = { what: 'model' };
+                else if (event.type === 'step_finish') signals.last = { what: 'step-end' };
+                if (event.type === 'tool_use' && event.part?.type === 'tool') {
+                    // 2.13.1: a command of opencode, said once it ended (it says nothing while it runs): a step, as Claude Code's.
+                    const id = String(event.part.callID ?? event.part.id ?? `tool-${shown.size}`);
+                    const label = toolLabel(String(event.part.tool ?? 'tool'), event.part.state?.input);
+                    shown.add(id);
+                    emit({ type: 'step', id, label, status: 'running' });
+                    emit({ type: 'step', id, label: '', status: 'done' });
+                    signals.last = { what: 'ran', label };
+                } else if (event.type === 'text' && signals.text && signals.text.length > before) {
                     emit({ type: 'text', text: signals.text.slice(before) });
                     wrote = true;
                 } else if (event.type === 'reasoning' && typeof event.part?.text === 'string') {
@@ -296,11 +318,16 @@ export function chatReader(engine: 'claude-code' | 'opencode', emit: (event: Cha
                 const name = String(block.name ?? '');
                 if (block.type !== 'tool_use' || name.startsWith('mcp__tools__') || name === 'ToolSearch') continue;
                 shown.add(String(block.id));
-                emit({ type: 'step', id: String(block.id), label: toolLabel(name, block.input), status: 'running' });
+                const label = toolLabel(name, block.input);
+                emit({ type: 'step', id: String(block.id), label, status: 'running' });
+                signals.last = { what: 'running', label };
             }
         } else if (event.type === 'user') {
             for (const block of event.message?.content ?? []) {
-                if (block.type === 'tool_result' && shown.has(String(block.tool_use_id))) emit({ type: 'step', id: String(block.tool_use_id), label: '', status: 'done' });
+                if (block.type === 'tool_result' && shown.has(String(block.tool_use_id))) {
+                    emit({ type: 'step', id: String(block.tool_use_id), label: '', status: 'done' });
+                    signals.last = { what: 'model' };
+                }
             }
         } else if (event.type === 'result') {
             ended = true;
@@ -594,6 +621,7 @@ export class ServerChats {
                 this.deps.log('chat answered', {
                     tenant: this.deps.tenant, chat: id, ...chat.label, code, seconds: Math.round((this.now() - began) / 1000), account: account.id,
                     ...(chat.stopped ? { stopped: chat.stopped } : {}),
+                    ...(chat.stopped === 'silent' ? { silentAfter: silentAfter(reader.signals.last) } : {}),
                     ...(usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens } : {}),
                     ...(credit ? { outOfCreditUntil: new Date(credit.until).toISOString(), creditFrom: credit.from } : {}),
                     ...(code !== 0 && !chat.stopped ? { tail: this.secretsOf(id).reduce((text, secret) => text.split(secret).join('***'), tail).replace(/sk-ant-[A-Za-z0-9_-]+/g, '[token]').slice(-300) } : {}),
@@ -611,7 +639,7 @@ export class ServerChats {
                     emit({ type: 'error', message: `no-credit:${new Date(credit.until).toISOString()}`, outcome: outcome('no-credit', credit.until) });
                     break;
                 }
-                if (chat.stopped === 'silent') emit({ type: 'error', message: 'silent', outcome: outcome('failed') });
+                if (chat.stopped === 'silent') emit({ type: 'error', message: 'silent', after: silentAfter(reader.signals.last), outcome: outcome('failed') });
                 else if (chat.stopped === 'stopped' || chat.stopped === 'ended') emit({ type: 'done', outcome: outcome('stopped') });
                 else if (ending?.type === 'done') emit({ type: 'done', outcome: outcome('ok') });
                 else if (ending?.type === 'error') emit({ ...ending, outcome: outcome('failed') });
