@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.13.0] - 2026-12-13
+
+### Added
+- `MAX_RUNS`: the agents "harness" of the runs at work at once on the whole runner, every tenant together (the
+  workers of a studio). Past it a run waits in the queue of its tenant and starts when one ends; a run asked with
+  `POST /v1/run` and no room answers `busy` (429). Empty or absent: as before, only `MAX_CHATS_PER_TENANT` limits them.
+- `GET /v1/platform/status`: `load.runs` (the agents of the runs at work) and `load.maxRuns` when set.
+- Client: `RunnerPlatformStatus.load.runs`, `load.maxRuns`.
+
 ## [2.12.0] - 2026-12-13
 
 ### Added

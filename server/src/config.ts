@@ -38,6 +38,11 @@ export interface RunnerConfig {
     workspaceTtlHours: number;
     /** 2.9: requests on the webhooks of the workflows of a tenant, per minute. */
     webhooksPerMinute: number;
+    /**
+     * 2.13: the agents "harness" of the runs at work at once on the machine, every tenant together (the workers of a
+     * studio); the others wait in their queue. None: only the chats of each tenant limit them.
+     */
+    maxRuns?: number;
 }
 
 export class ConfigError extends Error {}
@@ -75,5 +80,6 @@ export function readConfig(env: Vars = process.env): RunnerConfig {
         runRetentionDays: positive(env, 'RUN_RETENTION_DAYS', 30),
         workspaceTtlHours: positive(env, 'WORKSPACE_TTL_HOURS', 72),
         webhooksPerMinute: positive(env, 'WEBHOOKS_PER_MINUTE', 60),
+        ...(env.MAX_RUNS ? { maxRuns: positive(env, 'MAX_RUNS', 1) } : {}),
     };
 }

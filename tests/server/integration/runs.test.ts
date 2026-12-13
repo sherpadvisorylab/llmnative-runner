@@ -287,6 +287,37 @@ describe('runs in the background', () => {
         expect((await call('GET', `/v1/runs/${first.json.runId}`, { key })).json.status).toBe('ok');
     });
 
+    it('MAX_RUNS: the agents of the runs at once on the machine, every tenant together; the others wait in their queue', async () => {
+        let release: () => void = () => undefined;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        let started = 0;
+        const { call, register, tenant, runtime } = await start({
+            env: { MAX_RUNS: '1' },
+            harness: async () => {
+                started += 1;
+                if (started === 1) await gate;
+                return '{"pages":1}';
+            },
+        });
+        await register('agent', 'builder', harnessAgent([]));
+        const acme = await tenant('acme');
+        const globex = await tenant('globex');
+        for (const key of [acme, globex]) await call('PUT', '/v1/tenant/packages', { key, body: { agents: ['cms/builder'] } });
+        const ask = (key: string) => call('POST', '/v1/run?async=true', { key, body: { kind: 'agent', name: 'cms/builder', input: { site: 'x' } } });
+        const first = await ask(acme);
+        await until(async () => started, (count) => count === 1);
+        const second = await ask(globex);
+        await wait(300);
+        // The machine is full: the run of the other tenant waits, its agent not started.
+        expect(started).toBe(1);
+        expect((await call('GET', `/v1/runs/${second.json.runId}`, { key: globex })).json.status).toBe('queued');
+        expect(runtime.load()).toMatchObject({ runs: 1, maxRuns: 1 });
+        release();
+        await until(() => call('GET', `/v1/runs/${second.json.runId}`, { key: globex }), (read) => read.json.status === 'ok', 10_000);
+        expect((await call('GET', `/v1/runs/${first.json.runId}`, { key: acme })).json.status).toBe('ok');
+        expect(runtime.load()).toMatchObject({ runs: 0 });
+    });
+
     it('a run cancelled in the queue never runs', async () => {
         let release: () => void = () => undefined;
         const gate = new Promise<void>((resolve) => { release = resolve; });

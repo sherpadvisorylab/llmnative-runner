@@ -92,6 +92,7 @@ export class Runtime {
             tools: deps.tools ?? { run: async () => ({ code: 125, stdout: '', timedOut: false }) },
             images: deps.config.toolImages,
             maxToolsPerTenant: deps.config.maxToolsPerTenant,
+            ...(deps.config.maxRuns ? { maxRuns: deps.config.maxRuns } : {}),
             log: deps.log,
             ...(deps.now ? { now: deps.now } : {}),
         });
@@ -201,6 +202,9 @@ export class Runtime {
             completions: all.reduce((sum, tenant) => sum + tenant.completions.load, 0),
             tools: this.runs.load,
             maxChats: this.deps.config.maxChats,
+            // 2.13: the agents of the runs at work, against MAX_RUNS (none: no limit of the machine).
+            runs: this.runs.harnessLoad,
+            ...(this.deps.config.maxRuns ? { maxRuns: this.deps.config.maxRuns } : {}),
         };
     }
 

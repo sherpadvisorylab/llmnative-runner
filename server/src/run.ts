@@ -209,6 +209,8 @@ export type RunnerDeps = {
     images: Record<ToolRuntime, string>;
     /** Tools running at once per tenant. */
     maxToolsPerTenant: number;
+    /** 2.13: the agents "harness" of the runs at once on the machine, every tenant together (`MAX_RUNS`); none: no limit. */
+    maxRuns?: number;
     log: (line: string, details?: Record<string, unknown>) => void;
     now?: () => number;
 };
@@ -319,6 +321,8 @@ export class PackageRunner {
     private readonly now: () => number;
     /** 2.8: the agents "harness" waiting for a person, by run. */
     private readonly open = new Map<string, OpenHarness>();
+    /** 2.13: the harnesses of the runs open now, every tenant together, by run (`starting`: its room taken, its chat not yet). */
+    private readonly harnesses = new Map<string, { chats: ServerChats; chatId: string; user?: string; starting: boolean }>();
 
     constructor(deps: RunnerDeps) {
         this.deps = deps;
@@ -327,6 +331,14 @@ export class PackageRunner {
 
     get load(): number {
         return [...this.running.values()].reduce((sum, count) => sum + count, 0);
+    }
+
+    /** 2.13: the harnesses of the runs open now, every tenant together; one whose chat is gone (closed elsewhere) no longer counts. */
+    get harnessLoad(): number {
+        for (const [runId, open] of this.harnesses) {
+            if (!open.starting && !open.chats.has(open.chatId, open.user)) this.harnesses.delete(runId);
+        }
+        return this.harnesses.size;
     }
 
     /** R1: a run from start to end, in one request. */
@@ -542,12 +554,18 @@ export class PackageRunner {
         }
         const chatId = randomBytes(4).toString('hex');
         const prepared = hooks.prepared;
+        // 2.13: the machine full (`MAX_RUNS`): busy, the queue tries again; else its room taken before its chat starts.
+        if (this.deps.maxRuns && this.harnessLoad >= this.deps.maxRuns) throw new PackageError('busy', 429);
+        const room = { chats, chatId, ...(scope.who.user ? { user: scope.who.user } : {}), starting: true };
+        this.harnesses.set(runId, room);
         try {
             await chats.start(chatId, scope.who.user, [...tools].map(([name, tool]) => ({ name, description: tool.manifest.description, inputSchema: tool.manifest.inputSchema })), scope.who.label ?? {}, { files: true, ...(prepared ? { prepared: { env: prepared.env, secret: prepared.secret } } : {}) });
         } catch (error) {
+            this.harnesses.delete(runId);
             if (error instanceof ChatError && error.status === 429) throw new PackageError('busy', 429);
             throw error;
         }
+        room.starting = false;
         const threshold = request.options?.threshold ?? manifest.defaults.threshold;
         const open: OpenHarness = {
             chatId, chats, command, model, tools, scope, request,
@@ -735,6 +753,7 @@ export class PackageRunner {
 
     private async close(runId: string, open: OpenHarness, workspace?: RunHooks['workspace']) {
         this.open.delete(runId);
+        this.harnesses.delete(runId);
         const container = open.chats.containerOf(open.chatId);
         if (workspace && container && open.chats.host.copyOut) {
             const tar = await open.chats.host.copyOut(container, CHAT_WORK_DIR).catch(() => null);

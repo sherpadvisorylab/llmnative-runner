@@ -11,7 +11,7 @@
 # For a machine reading it, some lines are `NAME=value`: STEP=<phase>, RUNNER_URL=, PAIRING_CODE=, RUNNER_ERROR=.
 set -eu
 
-VERSION="2.12.0"
+VERSION="2.13.0"
 DIR="/opt/llmnative-runner"
 DOMAIN=""
 MAX_CHATS=""
@@ -117,6 +117,9 @@ services:
       # Chats open at once on the whole runner, and per tenant (about 1 GB of memory each while answering).
       MAX_CHATS: ${MAX_CHATS:-6}
       MAX_CHATS_PER_TENANT: ${MAX_CHATS_PER_TENANT:-6}
+      # 2.13: agents of the runs at work at once on the whole runner, every tenant together (the others wait in
+      # their queue); empty: only the chats of each tenant limit them.
+      MAX_RUNS: ${MAX_RUNS:-}
       # Memory and cores of each container of a harness (e.g. 3g and 3); empty: no limit.
       AGENT_MEMORY: ${AGENT_MEMORY:-}
       AGENT_CPUS: ${AGENT_CPUS:-}

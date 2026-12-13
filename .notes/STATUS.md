@@ -2,7 +2,8 @@
 
 | Versione | Stato | Note |
 |---|---|---|
-| 2.12.0 | 🔄 da pubblicare | Fase R6 (issue #9): `chat: false` nel manifest di un agente, tenuto e nel catalogo: un agente solo per i workflow, che le app non offrono in chat. |
+| 2.13.0 | 🔄 da pubblicare | `MAX_RUNS`: le run di agenti in background alla volta su tutta la macchina (i worker dello studio); le altre aspettano in coda. `load.runs`/`load.maxRuns` nello stato della piattaforma. |
+| 2.12.0 | ✅ pubblicata | Fase R6 (issue #9): `chat: false` nel manifest di un agente, tenuto e nel catalogo: un agente solo per i workflow, che le app non offrono in chat. |
 | 2.11.0 | ✅ pubblicata | Fase R5 (issue #8): `options.models` in ordine per una run e per un oggetto di `select` (il primo collegato con credito), `until` delle run harness senza credito, nei workflow `no-credit` non è un fallimento e l'oggetto riparte subito sul modello successivo con credito. |
 | 2.10.0 | ✅ pubblicata | Fase R4 (issue #7): hook `prepare` (repository clonato nell'area di lavoro, variabili nell'ambiente, segreti mascherati, eccezione dichiarata: il token nel container dell'agente), gruppi (`maxPerGroup`), fallimenti di fila (`failuresToError`), durata (`runMinutes`), modello per oggetto. Da provare su un runner vero: clone e push con un token d'installazione, Claude Code con Bash nel container. |
 | 2.9.0 | ✅ pubblicata | Fase R3 (issue #6): pacchetti `workflow` con hooks `verify`/`select`/`apply` nei container, trigger webhook (indirizzo non indovinabile), orari (cron nel fuso del tenant) e lancio a mano; motore deterministico con route dalla fonte (dispatch) o dal routing, claim per oggetto, `apply`, catena; lanci non interattivi (`writes: "auto"`); notifica firmata all'app. Da provare su un runner vero: hooks nei container, webhook di GitHub. |

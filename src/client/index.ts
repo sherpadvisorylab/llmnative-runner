@@ -69,7 +69,8 @@ export type RunnerStatus = {
     app?: string;
     /** The project of the platform key asking, before 2.0. */
     project?: string;
-    load: { chats: number; answering: number; completions: number; maxChats: number };
+    /** 2.13: `runs`, the agents of the runs at work; `maxRuns`, MAX_RUNS when set. */
+    load: { chats: number; answering: number; completions: number; maxChats: number; runs?: number; maxRuns?: number };
     machine: { totalBytes: number; availableBytes: number; cpus: number };
     tenants: RunnerTenant[];
 };

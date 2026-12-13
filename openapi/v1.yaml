@@ -145,7 +145,7 @@ paths:
       responses: { '201': { description: '{ code, expiresAt }' } }
   /v1/platform/status:
     get:
-      summary: (platform) Version, load, machine, tenants
+      summary: (platform) Version, load (2.13: load.runs, the agents of the runs at work, and load.maxRuns when MAX_RUNS is set), machine, tenants
       responses: { '200': { description: OK } }
   /v1/platform/tenants:
     get:

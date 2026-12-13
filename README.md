@@ -117,6 +117,10 @@ organization switches a workflow on with its agents, tools and configuration (`s
 hand. The app that owns a workflow hears of its runs at its address (`setNotify({ url })`: a POST signed with HMAC,
 tried again) and catches up with `runs({ origin: 'workflow', since })`. Settings: `WEBHOOKS_PER_MINUTE` (60).
 
+**2.13: the workers of the machine.** `MAX_RUNS` limits the agents of the runs at work at once on the whole runner,
+every tenant together: the others wait in their queue and start as one ends (`load.runs` and `load.maxRuns` in
+`GET /v1/platform/status`). Empty: as before, only the chats of each tenant (`MAX_CHATS_PER_TENANT`) limit them.
+
 **2.12: agents of a workflow only.** An agent says `chat: false` in its manifest when it exists for a workflow only
 (it works in the container its workflow prepares): the catalog keeps it, and the apps do not offer it in their chats.
 
