@@ -32,6 +32,7 @@ export function coolifyCompose(version: string): string {
         `      AGENT_IMAGE: ghcr.io/sherpadvisorylab/llmnative-runner-agent:\${RUNNER_VERSION:-${version}}`,
         '      PUBLIC_URL: ${SERVICE_FQDN_RUNNER_8080}',
         '      MAX_CHATS: ${MAX_CHATS:-6}',
+        '      MAX_RUNS: ${MAX_RUNS:-}',
         '    volumes:',
         '      - /var/run/docker.sock:/var/run/docker.sock',
         '      - runner-data:/data',
