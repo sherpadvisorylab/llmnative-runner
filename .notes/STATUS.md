@@ -2,7 +2,8 @@
 
 | Versione | Stato | Note |
 |---|---|---|
-| 2.13.1 | 🔄 da pubblicare | I comandi di un agente opencode come step della run; una run fermata perché muta dice cosa stava facendo (problems). |
+| 2.14.0 | 🔄 da pubblicare | Issue #10: i limiti della macchina (`maxRuns`, `agentMemory`, `agentCpus`) impostabili dalla piattaforma con `GET\|PUT /v1/platform/limits`, salvati nel volume, senza riavvio; `null` torna all'ambiente. |
+| 2.13.1 | ✅ pubblicata | I comandi di un agente opencode come step della run; una run fermata perché muta dice cosa stava facendo (problems). |
 | 2.13.0 | ✅ pubblicata | `MAX_RUNS`: le run di agenti in background alla volta su tutta la macchina (i worker dello studio); le altre aspettano in coda. `load.runs`/`load.maxRuns` nello stato della piattaforma. |
 | 2.12.0 | ✅ pubblicata | Fase R6 (issue #9): `chat: false` nel manifest di un agente, tenuto e nel catalogo: un agente solo per i workflow, che le app non offrono in chat. |
 | 2.11.0 | ✅ pubblicata | Fase R5 (issue #8): `options.models` in ordine per una run e per un oggetto di `select` (il primo collegato con credito), `until` delle run harness senza credito, nei workflow `no-credit` non è un fallimento e l'oggetto riparte subito sul modello successivo con credito. |

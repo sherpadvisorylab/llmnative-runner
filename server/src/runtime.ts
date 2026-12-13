@@ -10,6 +10,7 @@ import { ServerCompletions } from './completions.ts';
 import type { RunnerConfig } from './config.ts';
 import { Credit } from './credit.ts';
 import type { RunnerModule } from './modules.ts';
+import { PlatformLimits } from './limits.ts';
 import { Registry } from './registry.ts';
 import { PackageStore, TenantPackages } from './packages.ts';
 import { PackageRunner, type RunScope, type ToolHost } from './run.ts';
@@ -27,6 +28,8 @@ export type RuntimeDeps = {
     config: RunnerConfig;
     host: ChatHost;
     log: Log;
+    /** 2.14: the limits of the machine set by the platform; by default in `limits.json` of DATA_DIR, the environment under them. */
+    limits?: PlatformLimits;
     /** How a Claude subscription is signed in; by default `claude setup-token` in a container of the agent image. */
     claude?: (file: string) => ClaudeAccounts;
     /** Where the containers call the tools of a chat back, from inside the network; none: chats without tools. */
@@ -71,6 +74,8 @@ export class Runtime {
     /** 2.9: the workflows: their triggers, their engine, what their apps hear. */
     readonly workflows: Workflows;
     readonly deps: RuntimeDeps;
+    /** 2.14: MAX_RUNS, AGENT_MEMORY, AGENT_CPUS as the platform set them (the environment under them). */
+    readonly limits: PlatformLimits;
     private readonly tenants = new Map<string, TenantRuntime>();
     private readonly adminToken: string;
     /** The modules started (modules.ts): told when a tenant goes. */
@@ -86,13 +91,14 @@ export class Runtime {
         this.defaults = new DefaultsRegistry(dir);
         this.packages = new PackageStore(dir, deps.now);
         this.tenantPackages = new TenantPackages(dir);
+        this.limits = deps.limits ?? Runtime.limitsOf(deps.config);
         this.runs = new PackageRunner({
             store: this.packages,
             tenants: this.tenantPackages,
             tools: deps.tools ?? { run: async () => ({ code: 125, stdout: '', timedOut: false }) },
             images: deps.config.toolImages,
             maxToolsPerTenant: deps.config.maxToolsPerTenant,
-            ...(deps.config.maxRuns ? { maxRuns: deps.config.maxRuns } : {}),
+            maxRuns: () => this.limits.current().maxRuns,
             log: deps.log,
             ...(deps.now ? { now: deps.now } : {}),
         });
@@ -193,6 +199,15 @@ export class Runtime {
         this.accounts.forget(id);
     }
 
+    /** 2.14: the limits of the machine of a config: those saved in its DATA_DIR over those of its environment. */
+    static limitsOf(config: RunnerConfig): PlatformLimits {
+        return new PlatformLimits(join(config.dataDir, 'limits.json'), {
+            ...(config.maxRuns ? { maxRuns: config.maxRuns } : {}),
+            ...(config.agentMemory ? { agentMemory: config.agentMemory } : {}),
+            ...(config.agentCpus ? { agentCpus: config.agentCpus } : {}),
+        });
+    }
+
     /** How busy the runner is, every tenant together. */
     load() {
         const all = [...this.tenants.values()];
@@ -204,7 +219,7 @@ export class Runtime {
             maxChats: this.deps.config.maxChats,
             // 2.13: the agents of the runs at work, against MAX_RUNS (none: no limit of the machine).
             runs: this.runs.harnessLoad,
-            ...(this.deps.config.maxRuns ? { maxRuns: this.deps.config.maxRuns } : {}),
+            ...(this.limits.current().maxRuns ? { maxRuns: this.limits.current().maxRuns } : {}),
         };
     }
 

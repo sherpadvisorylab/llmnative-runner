@@ -318,6 +318,54 @@ describe('runs in the background', () => {
         expect(runtime.load()).toMatchObject({ runs: 0 });
     });
 
+    it('2.14: the limits set by the platform hold for the next run, without restart; null goes back to the environment', async () => {
+        let release: () => void = () => undefined;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        let started = 0;
+        const { call, cms, register, tenant, runtime, dataDir } = await start({
+            env: { AGENT_MEMORY: '2g' },
+            harness: async () => {
+                started += 1;
+                if (started === 1) await gate;
+                return '{"pages":1}';
+            },
+        });
+        await register('agent', 'builder', harnessAgent([]));
+        const acme = await tenant('acme');
+        await call('PUT', '/v1/tenant/packages', { key: acme, body: { agents: ['cms/builder'] } });
+        // What the environment says, and where it comes from.
+        expect((await call('GET', '/v1/platform/limits', { key: cms })).json).toMatchObject({
+            maxRuns: null, agentMemory: '2g', agentCpus: null, source: { maxRuns: 'none', agentMemory: 'environment', agentCpus: 'none' },
+        });
+        // A project key may not touch them; wrong values refused whole, with the reasons.
+        expect((await call('PUT', '/v1/platform/limits', { key: acme, body: { maxRuns: 1 } })).status).toBe(403);
+        const wrong = await call('PUT', '/v1/platform/limits', { key: cms, body: { maxRuns: 0, agentMemory: 'lots', agentCpus: 0.7, workers: 2 } });
+        expect(wrong.status).toBe(400);
+        expect(wrong.json.problems).toHaveLength(4);
+        expect((await call('GET', '/v1/platform/limits', { key: cms })).json.source.maxRuns).toBe('none');
+        // MAX_RUNS 1 from the platform: the next runs wait for the machine.
+        const set = await call('PUT', '/v1/platform/limits', { key: cms, body: { maxRuns: 1, agentCpus: 1.5 } });
+        expect(set.json).toMatchObject({ maxRuns: 1, agentMemory: '2g', agentCpus: 1.5, source: { maxRuns: 'saved', agentMemory: 'environment', agentCpus: 'saved' } });
+        expect((await call('GET', '/v1/platform/status', { key: cms })).json.limits).toMatchObject({ maxRuns: 1, agentCpus: 1.5 });
+        const ask = () => call('POST', '/v1/run?async=true', { key: acme, body: { kind: 'agent', name: 'cms/builder', input: { site: 'x' } } });
+        await ask();
+        await until(async () => started, (count) => count === 1);
+        const second = await ask();
+        await wait(300);
+        expect(started).toBe(1);
+        expect((await call('GET', `/v1/runs/${second.json.runId}`, { key: acme })).json.status).toBe('queued');
+        expect(runtime.load()).toMatchObject({ runs: 1, maxRuns: 1 });
+        release();
+        await until(() => call('GET', `/v1/runs/${second.json.runId}`, { key: acme }), (read) => read.json.status === 'ok', 10_000);
+        // A restart keeps what was saved.
+        const again = new Runtime({ config: readConfig({ DATA_DIR: dataDir, RUNNER_VERSION: '2.8.0', CONSOLE_DIR: '', AGENT_MEMORY: '2g' }), host: { start: async () => {}, exec: async () => 0, remove: async () => {} }, log: () => undefined, claude: (path) => new ClaudeAccounts(path, () => { throw new Error('no CLI'); }) });
+        expect(again.limits.current()).toEqual({ maxRuns: 1, agentMemory: '2g', agentCpus: 1.5 });
+        // null: back to the environment.
+        const back = await call('PUT', '/v1/platform/limits', { key: cms, body: { maxRuns: null, agentMemory: '3G' } });
+        expect(back.json).toMatchObject({ maxRuns: null, agentMemory: '3g', source: { maxRuns: 'none', agentMemory: 'saved', agentCpus: 'saved' } });
+        expect(runtime.load()).not.toHaveProperty('maxRuns');
+    });
+
     it('a run cancelled in the queue never runs', async () => {
         let release: () => void = () => undefined;
         const gate = new Promise<void>((resolve) => { release = resolve; });

@@ -145,8 +145,16 @@ paths:
       responses: { '201': { description: '{ code, expiresAt }' } }
   /v1/platform/status:
     get:
-      summary: (platform) Version, load (2.13: load.runs, the agents of the runs at work, and load.maxRuns when MAX_RUNS is set), machine, tenants
+      summary: (platform) Version, load (2.13: load.runs, the agents of the runs at work, and load.maxRuns when MAX_RUNS is set), machine, limits (2.14), tenants
       responses: { '200': { description: OK } }
+  /v1/platform/limits:
+    get:
+      summary: (platform) 2.14 The limits of the machine in force, and where each comes from
+      responses: { '200': { description: '{ maxRuns, agentMemory, agentCpus (null: no limit), source: { maxRuns, agentMemory, agentCpus: saved|environment|none }, environment }' }, '403': { description: a project key } }
+    put:
+      summary: (platform) 2.14 Sets the limits of the machine for the next agents, without restart; null goes back to the environment, a field left out stays
+      requestBody: { content: { application/json: { schema: { type: object, additionalProperties: false, properties: { maxRuns: { type: [integer, 'null'], minimum: 1, maximum: 1000 }, agentMemory: { type: [string, 'null'], pattern: '^[1-9][0-9]{0,5}[mMgG]$' }, agentCpus: { type: [number, 'null'], minimum: 0.5, maximum: 64, multipleOf: 0.5 } } } } } }
+      responses: { '200': { description: 'the limits as GET' }, '400': { description: 'invalid { problems }' }, '403': { description: a project key } }
   /v1/platform/tenants:
     get:
       summary: (platform) The tenants

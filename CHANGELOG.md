@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.14.0] - 2026-12-14
+
+### Added
+- The limits of the machine set by the platform (runner #10): `GET|PUT /v1/platform/limits` (platform key) with
+  `maxRuns` (1-1000), `agentMemory` (`512m`, `3g`) and `agentCpus` (0.5-64, in halves). Saved in `limits.json` of the
+  volume, they win over `MAX_RUNS`, `AGENT_MEMORY` and `AGENT_CPUS` of the environment and hold for the next agents,
+  without restart; `null` goes back to the environment. Wrong values: 400 `invalid` with `problems`, nothing saved.
+  `GET /v1/platform/status` says `limits`, each with its `source` (`saved`, `environment`, `none`). Client
+  `platform.limits()`, `platform.setLimits(patch)`.
+
 ## [2.13.1] - 2026-12-13
 
 ### Fixed

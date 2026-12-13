@@ -6,6 +6,7 @@ import { ChatError, chatFilesOf } from './chats.ts';
 import { CompletionError, completionRequestOf, offerOf } from './completions.ts';
 import { contextOf, systemOf } from './launch.ts';
 import { isDefaultProvider, providerDefaultOf } from './defaults.ts';
+import { LimitsError } from './limits.ts';
 import { readMachine } from './machine.ts';
 import { CLAUDE_CODE, accountKey } from './providers.ts';
 import { PERMISSIONS, PROJECT_ID, RegistryError, type KeyRecord, type Permission } from './registry.ts';
@@ -31,6 +32,7 @@ import type { Runtime } from './runtime.ts';
 //   POST /v1/admin/migrate-tenants                       (admin token) 2.0: `<app>-<org>` → `<org>` (`apply`, `map`)
 //   GET  /v1/platform/status                             (platform) version, load, machine, tenants, update
 //   GET|POST /v1/platform/update                         (platform) the last update; start one { version } (2.5)
+//   GET|PUT /v1/platform/limits                          (platform) 2.14: maxRuns, agentMemory, agentCpus of the machine (null: the environment)
 //   GET|POST /v1/platform/tenants, DELETE …/<id>         (platform) tenants
 //   GET|POST /v1/platform/tenants/<id>/keys, DELETE …/<key>  (platform) project keys of a tenant
 //   GET|DELETE /v1/platform/keys[/<id>]                  (platform) platform keys
@@ -206,6 +208,8 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 ...(runtime.config.publicUrl ? { url: runtime.config.publicUrl } : {}),
                 load: runtime.load(),
                 machine: await readMachine(),
+                // 2.14: the limits in force and where each comes from.
+                limits: runtime.limits.view(),
                 ...(caller.kind === 'platform' && caller.key.app ? { app: caller.key.app } : {}),
                 ...(caller.kind === 'platform' && caller.key.project ? { project: caller.key.project } : {}),
                 tenants: tenantsOf(caller).map((tenant) => ({ ...tenant, usersWithAccounts: runtime.usersWithAccounts(tenant.id) })),
@@ -213,6 +217,21 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 updatable: !!runtime.deps.updater,
                 ...(runtime.deps.updater?.last() ? { update: runtime.deps.updater.last() } : {}),
             });
+        }
+        // 2.14: the limits of the machine, for the next agents: no restart.
+        if (what === 'limits' && !id) {
+            if (request.method === 'GET') return send(response, 200, runtime.limits.view());
+            if (request.method === 'PUT') {
+                const body = await json(request);
+                try {
+                    const view = runtime.limits.set(body);
+                    runtime.deps.log('limits set', { by: keyName(caller), maxRuns: view.maxRuns, agentMemory: view.agentMemory, agentCpus: view.agentCpus });
+                    return send(response, 200, view);
+                } catch (error) {
+                    if (error instanceof LimitsError) throw new HttpError(400, 'invalid', { problems: error.problems });
+                    throw error;
+                }
+            }
         }
         // 2.5: the update of the runner by itself, asked by a platform key (an admin of an app).
         if (what === 'update' && !id) {

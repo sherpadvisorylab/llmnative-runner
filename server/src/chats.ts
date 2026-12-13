@@ -120,8 +120,24 @@ export interface ChatHost {
     remove(name: string): Promise<void>;
 }
 
-/** The containers of the chats, through the Docker socket; the values of the variables never on a command line. */
-export function dockerChatHost(command = 'docker', network?: string, limits: { memory?: string; cpus?: number } = {}): ChatHost {
+export type AgentLimits = { memory?: string; cpus?: number };
+
+/** The `docker run` of the container of a chat: its network, its limits, nothing else of the runner. */
+export function chatContainerArgs(name: string, image: string, owner: string, network: string | undefined, limits: AgentLimits): string[] {
+    return [
+        'run', '-d', '--name', name, '--label', `${CHAT_LABEL}=${owner}`,
+        ...(network ? ['--network', network] : []),
+        ...(limits.memory ? ['--memory', limits.memory] : []),
+        ...(limits.cpus ? ['--cpus', String(limits.cpus)] : []),
+        '--entrypoint', 'sleep', image, 'infinity',
+    ];
+}
+
+/**
+ * The containers of the chats, through the Docker socket; the values of the variables never on a command line.
+ * 2.14: the limits may be a function, read at each container started (those of the platform, `limits.ts`).
+ */
+export function dockerChatHost(command = 'docker', network?: string, limits: AgentLimits | (() => AgentLimits) = {}): ChatHost {
     const run = (args: string[], env: Record<string, string> = {}, onOutput?: (chunk: string) => void) => new Promise<number>((resolve) => {
         const child = spawn(command, args, { env: { PATH: process.env.PATH, DOCKER_HOST: process.env.DOCKER_HOST, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
         child.stdout.on('data', (chunk: Buffer) => onOutput?.(chunk.toString('utf8')));
@@ -131,13 +147,7 @@ export function dockerChatHost(command = 'docker', network?: string, limits: { m
     });
     return {
         async start(name, image, owner) {
-            const code = await run([
-                'run', '-d', '--name', name, '--label', `${CHAT_LABEL}=${owner}`,
-                ...(network ? ['--network', network] : []),
-                ...(limits.memory ? ['--memory', limits.memory] : []),
-                ...(limits.cpus ? ['--cpus', String(limits.cpus)] : []),
-                '--entrypoint', 'sleep', image, 'infinity',
-            ]);
+            const code = await run(chatContainerArgs(name, image, owner, network, typeof limits === 'function' ? limits() : limits));
             if (code !== 0) throw new Error('the container did not start');
         },
         exec: (name, script, env, onOutput) => run(['exec', ...Object.keys(env).flatMap((key) => ['-e', key]), name, 'bash', '-lc', script], env, onOutput),

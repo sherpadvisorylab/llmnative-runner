@@ -209,8 +209,11 @@ export type RunnerDeps = {
     images: Record<ToolRuntime, string>;
     /** Tools running at once per tenant. */
     maxToolsPerTenant: number;
-    /** 2.13: the agents "harness" of the runs at once on the machine, every tenant together (`MAX_RUNS`); none: no limit. */
-    maxRuns?: number;
+    /**
+     * 2.13: the agents "harness" of the runs at once on the machine, every tenant together (`MAX_RUNS`); none: no limit.
+     * 2.14: a function too, read at each agent started (the limits of the platform, `limits.ts`).
+     */
+    maxRuns?: number | (() => number | undefined);
     log: (line: string, details?: Record<string, unknown>) => void;
     now?: () => number;
 };
@@ -555,7 +558,8 @@ export class PackageRunner {
         const chatId = randomBytes(4).toString('hex');
         const prepared = hooks.prepared;
         // 2.13: the machine full (`MAX_RUNS`): busy, the queue tries again; else its room taken before its chat starts.
-        if (this.deps.maxRuns && this.harnessLoad >= this.deps.maxRuns) throw new PackageError('busy', 429);
+        const maxRuns = typeof this.deps.maxRuns === 'function' ? this.deps.maxRuns() : this.deps.maxRuns;
+        if (maxRuns && this.harnessLoad >= maxRuns) throw new PackageError('busy', 429);
         const room = { chats, chatId, ...(scope.who.user ? { user: scope.who.user } : {}), starting: true };
         this.harnesses.set(runId, room);
         try {

@@ -60,9 +60,15 @@ async function main() {
     const network = config.network ?? await ownNetwork(hostname());
     const removed = await removeLeftovers();
     if (removed) log('containers of before removed', { count: removed });
+    // 2.14: the limits of the agents read at each container started: those the platform saved, else the environment.
+    const limits = Runtime.limitsOf(config);
     const runtime = new Runtime({
         config,
-        host: dockerChatHost('docker', network, { memory: config.agentMemory, cpus: config.agentCpus }),
+        limits,
+        host: dockerChatHost('docker', network, () => {
+            const now = limits.current();
+            return { ...(now.agentMemory ? { memory: now.agentMemory } : {}), ...(now.agentCpus ? { cpus: now.agentCpus } : {}) };
+        }),
         log,
         // 2.7: the tools of the packages, each in a container of its own.
         tools: dockerToolHost('docker', { memory: config.toolMemory, cpus: config.toolCpus }),

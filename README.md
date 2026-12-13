@@ -117,6 +117,11 @@ organization switches a workflow on with its agents, tools and configuration (`s
 hand. The app that owns a workflow hears of its runs at its address (`setNotify({ url })`: a POST signed with HMAC,
 tried again) and catches up with `runs({ origin: 'workflow', since })`. Settings: `WEBHOOKS_PER_MINUTE` (60).
 
+**2.14: the limits of the machine from the platform.** `PUT /v1/platform/limits` (a platform key) sets `maxRuns`,
+`agentMemory` (`512m`, `3g`) and `agentCpus` (in halves) without SSH nor restart: they hold for the next agents, saved
+in `limits.json` of the volume over `MAX_RUNS`, `AGENT_MEMORY` and `AGENT_CPUS`; `null` goes back to the environment.
+`GET /v1/platform/limits` (and `limits` in the status) says those in force and where each comes from.
+
 **2.13: the workers of the machine.** `MAX_RUNS` limits the agents of the runs at work at once on the whole runner,
 every tenant together: the others wait in their queue and start as one ends (`load.runs` and `load.maxRuns` in
 `GET /v1/platform/status`). Empty: as before, only the chats of each tenant (`MAX_CHATS_PER_TENANT`) limit them.

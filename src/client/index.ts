@@ -72,8 +72,24 @@ export type RunnerStatus = {
     /** 2.13: `runs`, the agents of the runs at work; `maxRuns`, MAX_RUNS when set. */
     load: { chats: number; answering: number; completions: number; maxChats: number; runs?: number; maxRuns?: number };
     machine: { totalBytes: number; availableBytes: number; cpus: number };
+    /** 2.14: the limits of the machine in force. */
+    limits?: RunnerLimits;
     tenants: RunnerTenant[];
 };
+
+/**
+ * 2.14: the limits of the machine: the agents of the runs at once (MAX_RUNS), the memory (`512m`, `3g`) and the cores
+ * (in halves) of each agent. `null`: no limit; `source`: saved by a platform, from the environment, or none.
+ */
+export type RunnerLimits = {
+    maxRuns: number | null;
+    agentMemory: string | null;
+    agentCpus: number | null;
+    source: Record<'maxRuns' | 'agentMemory' | 'agentCpus', 'saved' | 'environment' | 'none'>;
+    environment: { maxRuns?: number; agentMemory?: string; agentCpus?: number };
+};
+/** What `setLimits` changes: a value saves it, `null` goes back to the environment, a field left out stays. */
+export type RunnerLimitsPatch = { maxRuns?: number | null; agentMemory?: string | null; agentCpus?: number | null };
 
 /** A pairing request made by a platform: `request` is its secret (keep it in the backend), `code` is shown on both sides. */
 export type RunnerPairingRequest = { request: string; code: string; approveUrl: string; expiresAt: string; interval: number };
@@ -380,6 +396,10 @@ export class RunnerClient {
     // ── Platform key ────────────────────────────────────────────────────────────────────────────────────────
     readonly platform = {
         status: (): Promise<RunnerStatus> => this.request('GET', '/v1/platform/status'),
+        /** 2.14: the limits of the machine in force. */
+        limits: (): Promise<RunnerLimits> => this.request('GET', '/v1/platform/limits'),
+        /** 2.14: sets the limits of the machine, for the next agents (no restart); wrong values: 400 `invalid` with `problems`. */
+        setLimits: (patch: RunnerLimitsPatch): Promise<RunnerLimits> => this.request('PUT', '/v1/platform/limits', patch),
         /** 2.5: the runner updates itself to `version` (refused: busy, running, same, not-compose…); then `updateState`. */
         update: async (version: string): Promise<RunnerUpdate> => (await this.request<{ update: RunnerUpdate }>('POST', '/v1/platform/update', { version })).update,
         updateState: async (): Promise<RunnerUpdate | null> => (await this.request<{ update: RunnerUpdate | null }>('GET', '/v1/platform/update')).update,
