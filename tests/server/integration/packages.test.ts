@@ -174,6 +174,12 @@ describe('packages over HTTP', () => {
         expect((await run()).json.status).toBe('below-threshold');
         text = '{"kind":"maybe"}';
         expect((await run()).json).toMatchObject({ status: 'error', error: 'invalid-output' });
+        // 2.12 (#9): an agent of a workflow only is in the catalog with chat: false, and runs as the others.
+        await call('PUT', '/v1/packages/agent/classifier', { key: cms, raw: archiveOf(agentFiles('classifier', { chat: false, version: '1.1.0' })) });
+        const listed = (await call('GET', '/v1/packages', { key })).json.packages.find((item: any) => item.name === 'cms/classifier');
+        expect(listed.manifest.chat).toBe(false);
+        text = '{"kind":"lead","confidence":0.9}';
+        expect((await run()).json.status).toBe('ok');
         expect((await call('POST', '/v1/run', { key, body: { kind: 'agent', name: 'cms/classifier', command: 'nope', input: {} } })).json).toMatchObject({ error: 'no-command' });
     });
 

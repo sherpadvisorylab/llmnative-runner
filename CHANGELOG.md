@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.12.0] - 2026-12-13
+
+### Added
+- An agent of a workflow only (runner #9, phase R6): the manifest of an agent takes `chat` (a boolean); `chat: false`
+  is kept and in the catalog (`GET /v1/packages`), so the apps do not offer the agent in their chats. Absent or `true`:
+  as before. Anything else is a problem of the manifest. The agent runs as the others (a workflow, `POST /v1/run`).
+- Client: `RunnerAgentManifest.chat`.
+
 ## [2.11.0] - 2026-12-12
 
 ### Added

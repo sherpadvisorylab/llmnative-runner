@@ -62,6 +62,8 @@ export type AgentManifest = {
     defaults: { provider?: string; model?: string; effort?: string; threshold?: number };
     commands: AgentCommand[];
     tools: string[];
+    /** 2.12: `false` = an agent of a workflow only: the apps do not offer it in their chats. Absent = offered. */
+    chat?: false;
 };
 
 /** 2.9: what starts a workflow: a request on its address, a time of the tenant, a run asked. */
@@ -341,6 +343,7 @@ export function manifestOf(kind: PackageKind, name: string, files: TarFile[]): {
     if (!Array.isArray(tools) || !tools.every((tool) => typeof tool === 'string' && (PACKAGE_NAME.test(tool) || FULL_NAME.test(tool)))) problems.push('tools must be a list of names of tools');
     else if (tools.length && given.execution === 'model') problems.push('an agent "model" uses no tools: execution "harness" for an agent with tools');
     else if (tools.length > 20) problems.push('tools: 20 at most');
+    if (given.chat !== undefined && typeof given.chat !== 'boolean') problems.push('chat must be true or false');
     if (problems.length) return { problems };
     const preset = defaults as Record<string, unknown>;
     return {
@@ -354,6 +357,7 @@ export function manifestOf(kind: PackageKind, name: string, files: TarFile[]): {
             },
             commands,
             tools: (tools as string[]).map(String),
+            ...(given.chat === false ? { chat: false as const } : {}),
         },
     };
 }

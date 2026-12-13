@@ -93,6 +93,8 @@ export type RunnerAgentManifest = {
     defaults: { provider?: string; model?: string; effort?: string; threshold?: number };
     commands: Array<{ name: string; summary: string; instruction: string; inputSchema: Record<string, unknown>; outputSchema: Record<string, unknown> }>;
     tools: string[];
+    /** 2.12: `false` = an agent of a workflow only: the apps do not offer it in their chats. */
+    chat?: false;
 };
 /** 2.9: what starts a workflow. */
 export type RunnerWorkflowTrigger =

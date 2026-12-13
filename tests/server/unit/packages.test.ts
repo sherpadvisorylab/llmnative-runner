@@ -31,6 +31,16 @@ describe('manifests', () => {
         expect(manifestOf('agent', 'classifier', agentFiles())).toMatchObject({ manifest: { kind: 'agent', execution: 'model', tools: [] } });
     });
 
+    it('2.12: an agent of a workflow only says chat: false; anything else is not a boolean (#9)', () => {
+        expect(manifestOf('agent', 'classifier', agentFiles('classifier', { chat: false }))).toMatchObject({ manifest: { kind: 'agent', chat: false } });
+        const offered = manifestOf('agent', 'classifier', agentFiles('classifier', { chat: true }));
+        expect('manifest' in offered && 'chat' in offered.manifest).toBe(false);
+        const plain = manifestOf('agent', 'classifier', agentFiles());
+        expect('manifest' in plain && 'chat' in plain.manifest).toBe(false);
+        const wrong = manifestOf('agent', 'classifier', agentFiles('classifier', { chat: 'no' }));
+        expect('problems' in wrong && wrong.problems).toEqual(['chat must be true or false']);
+    });
+
     it('says what is wrong', () => {
         const wrong = manifestOf('tool', 'other', toolFiles('read_sitemap', 'one', { runtime: 'ruby', timeoutSeconds: 900 }));
         expect('problems' in wrong && wrong.problems).toEqual(expect.arrayContaining([

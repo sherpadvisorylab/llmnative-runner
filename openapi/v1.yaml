@@ -233,7 +233,7 @@ paths:
   /v1/packages:
     get:
       summary: (any key, 2.7) The catalog — the packages of every app
-      responses: { '200': { description: '{ packages: [{ kind: agent|tool, name: <owner>/<name>, owner, version, digest, size, registeredAt, status: ready|broken, problem?, manifest }] }' } }
+      responses: { '200': { description: '{ packages: [{ kind: agent|tool, name: <owner>/<name>, owner, version, digest, size, registeredAt, status: ready|broken, problem?, manifest (2.12: an agent may have chat: false, an agent of a workflow only) }] }' } }
     delete:
       summary: (platform of an app, 2.7) Takes away every package of the app (it disconnects the runner)
       responses: { '200': { description: '{ removed: [{ kind, name }] }' }, '403': { description: 'forbidden | no-app' } }
