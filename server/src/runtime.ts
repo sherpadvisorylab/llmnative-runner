@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { dirname, join } from 'node:path';
 import { AccountsRegistry } from './accounts.ts';
 import { DefaultsRegistry } from './defaults.ts';
+import { ModelChoices } from './choices.ts';
 import type { Updater } from './update.ts';
 import { ServerChats, type ChatHost } from './chats.ts';
 import { ClaudeAccounts } from './claudeAccounts.ts';
@@ -65,6 +66,8 @@ export class Runtime {
     readonly accounts: AccountsRegistry;
     /** 2.4: the model and the effort of each provider a tenant starts with. */
     readonly defaults: DefaultsRegistry;
+    /** 2.16: the models the tenants chose for the agents of their projects. */
+    readonly choices: ModelChoices;
     /** 2.7: the packages of the apps, what each tenant switched on, and their runs. */
     readonly packages: PackageStore;
     readonly tenantPackages: TenantPackages;
@@ -89,6 +92,7 @@ export class Runtime {
         this.adminToken = adminTokenOf(join(dir, 'admin-token'));
         this.accounts = new AccountsRegistry(dir, deps.claude ?? ((file) => ClaudeAccounts.docker(file, deps.config.agentImage)));
         this.defaults = new DefaultsRegistry(dir);
+        this.choices = new ModelChoices(dir);
         this.packages = new PackageStore(dir, deps.now);
         this.tenantPackages = new TenantPackages(dir);
         this.limits = deps.limits ?? Runtime.limitsOf(deps.config);

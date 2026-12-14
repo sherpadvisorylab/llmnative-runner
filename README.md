@@ -117,6 +117,11 @@ organization switches a workflow on with its agents, tools and configuration (`s
 hand. The app that owns a workflow hears of its runs at its address (`setNotify({ url })`: a POST signed with HMAC,
 tried again) and catches up with `runs({ origin: 'workflow', since })`. Settings: `WEBHOOKS_PER_MINUTE` (60).
 
+**2.16: the model of a run resolved when it starts.** Agentico writes, with `PUT /v1/choices`, the model and effort the
+tenant chose for each agent of each project. A workflow object that says whose it is (`choice: { project, agent }`) runs
+on that choice, then on the models it carries, then on the default of the tenant (its first provider with a model);
+with none, the run does not start (`no-default`). Changing a model needs no new package.
+
 **2.15: the rules of a workflow for a tenant.** `PUT /v1/tenant/workflows/<owner>/<name>/rules` sets how long a run
 may last (`runMinutes`, up to `claimMinutes`), the failed runs in a row before `onError` (`failuresToError`) and the runs
 at once in a group (`maxPerGroup`) for the tenant, over the manifest's, from the next run; `null` puts the manifest's

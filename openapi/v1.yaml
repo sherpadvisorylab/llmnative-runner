@@ -224,6 +224,16 @@ paths:
       summary: The order of the accounts of a provider
       requestBody: { content: { application/json: { schema: { type: object, properties: { provider: { type: string }, ids: { type: array, items: { type: string } } } } } } }
       responses: { '200': { description: '{ accounts }' } }
+  /v1/choices:
+    get:
+      summary: (2.16) The models the tenant chose for the agents of its projects, and its default on the runner
+      parameters: [{ $ref: '#/components/parameters/tenant' }, { $ref: '#/components/parameters/user' }]
+      responses: { '200': { description: '{ projects: { <project>: { <agent>: { provider, model, effort? } } }, default: { provider, model, effort? } | null }' } }
+    put:
+      summary: (tenant, accounts:tenant, 2.16) Sets the choices of a project; none takes it away
+      parameters: [{ $ref: '#/components/parameters/tenant' }]
+      requestBody: { content: { application/json: { schema: { type: object, required: [project, agents], properties: { project: { type: string }, agents: { type: object } } } } } }
+      responses: { '200': { description: '{ projects, default }' }, '400': { description: invalid } }
   /v1/models:
     get:
       summary: What can run now for the person (their accounts, then the tenant's)

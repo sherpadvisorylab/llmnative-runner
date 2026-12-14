@@ -2,7 +2,8 @@
 
 | Versione | Stato | Note |
 |---|---|---|
-| 2.15.0 | 🔄 da pubblicare | Agentico #44: le regole di un workflow per tenant (`runMinutes`, `failuresToError`, `maxPerGroup`) con `GET\|PUT /v1/tenant/workflows/<o>/<n>/rules`, sopra quelle del manifest; `null` le rimette. |
+| 2.16.0 | 🔄 da pubblicare | Issue #11: il modello di un agente del workflow risolto alla partenza della run: le scelte per progetto e agente (`GET\|PUT /v1/choices`, scritte da Agentico), poi i modelli dell'oggetto, poi il default del tenant; senza nulla la run non parte (`no-default`). |
+| 2.15.0 | ✅ pubblicata | Agentico #44: le regole di un workflow per tenant (`runMinutes`, `failuresToError`, `maxPerGroup`) con `GET\|PUT /v1/tenant/workflows/<o>/<n>/rules`, sopra quelle del manifest; `null` le rimette. |
 | 2.14.0 | ✅ pubblicata | Issue #10: i limiti della macchina (`maxRuns`, `agentMemory`, `agentCpus`) impostabili dalla piattaforma con `GET\|PUT /v1/platform/limits`, salvati nel volume, senza riavvio; `null` torna all'ambiente. |
 | 2.13.1 | ✅ pubblicata | I comandi di un agente opencode come step della run; una run fermata perché muta dice cosa stava facendo (problems). |
 | 2.13.0 | ✅ pubblicata | `MAX_RUNS`: le run di agenti in background alla volta su tutta la macchina (i worker dello studio); le altre aspettano in coda. `load.runs`/`load.maxRuns` nello stato della piattaforma. |

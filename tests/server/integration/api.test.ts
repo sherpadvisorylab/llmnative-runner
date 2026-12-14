@@ -388,6 +388,25 @@ describe('the runner over HTTP', () => {
         expect((await call('PUT', '/v1/defaults/opencode-go', { ...tenant, body: {} })).json.defaults).toEqual({ 'claude-code': { model: 'opus', effort: 'high' } });
     });
 
+    // 2.16 (runner #11): the models the tenant chose for the agents of its projects, and its default on the runner.
+    it('the choices of a tenant: read by whoever uses it, set by whoever administers it, checked; the default beside them', async () => {
+        const { call, tenantKey, platformKey, lines } = await start();
+        const ana = { key: tenantKey, headers: { 'x-runner-user': 'ana' } };
+        const tenant = { key: platformKey, headers: { 'x-runner-tenant': 'acme' } };
+        expect((await call('GET', '/v1/choices', ana)).json).toEqual({ projects: {}, default: null });
+        const agents = { analyst: { provider: 'claude-code', model: 'opus', effort: 'high' } };
+        expect((await call('PUT', '/v1/choices', { ...ana, body: { project: 'acme/site', agents } })).status).toBe(403);
+        await call('PUT', '/v1/defaults/claude-code', { ...tenant, body: { model: 'sonnet' } });
+        const set = await call('PUT', '/v1/choices', { ...tenant, body: { project: 'acme/site', agents } });
+        expect(set.json).toEqual({ projects: { 'acme/site': agents }, default: { provider: 'claude-code', model: 'sonnet' } });
+        expect((await call('GET', '/v1/choices', ana)).json.projects).toEqual({ 'acme/site': agents });
+        expect(lines.some((line) => line.msg === 'choices set' && line.project === 'acme/site' && line.agents === 1)).toBe(true);
+        for (const body of [{ project: '../x', agents }, { project: 'acme/site', agents: { analyst: { provider: 'claude-code' } } }, { project: 'acme/site', agents: { analyst: { provider: 'claude-code', model: 'opus', effort: 'huge' } } }]) {
+            expect((await call('PUT', '/v1/choices', { ...tenant, body })).status).toBe(400);
+        }
+        expect((await call('PUT', '/v1/choices', { ...tenant, body: { project: 'acme/site', agents: {} } })).json.projects).toEqual({});
+    });
+
     // 2.5 (runner #3, step 4): the update by itself, asked by a platform key.
     it('a platform key starts the update of the runner and reads how it goes; a person or a tenant cannot', async () => {
         const { call, platformKey, tenantKey } = await start();

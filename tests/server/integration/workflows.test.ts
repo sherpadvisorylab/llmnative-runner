@@ -760,3 +760,40 @@ describe('workflows (2.11)', () => {
         expect(applies(calls)[0]!.input.onError).toBeUndefined();
     });
 });
+
+// 2.16 (runner #11): the model of a run resolved when it starts, as the tenant chose it for the project and the agent.
+describe('workflows (2.16)', () => {
+    const applies = (calls: Array<{ hook: string; input: any }>) => calls.filter((item) => item.hook === 'apply');
+
+    it('the choice of the project first, then the models of the object, then the default of the tenant; nothing: no-default', async () => {
+        const calls: Array<{ hook: string; input: any }> = [];
+        let object: Record<string, unknown> = { key: 'acme/site#20', state: ['needs:writer'], input: { issue: '#20' }, choice: { project: 'acme/site', agent: 'analyst' }, options: { models: [{ provider: 'claude-code', model: 'sonnet' }] } };
+        const { runtime, call, acme, ready, execs } = await start({ hook: (hook, input) => github(calls, () => [object])(hook, input) });
+        await ready();
+        const models = () => execs.filter((item) => !item.script.includes('git clone')).map((item) => [item.env.RUNNER_MODEL, item.env.RUNNER_EFFORT]);
+        const run = async (count: number) => {
+            expect((await call('POST', '/v1/run', { key: acme, body: { kind: 'workflow', name: 'cms/issues', input: {} } })).json.launched).toHaveLength(1);
+            await until(() => applies(calls).length, (seen) => seen === count);
+            await runtime.workflows.idle();
+        };
+        // No choice yet: the models of the object (those of the package, as before).
+        await run(1);
+        expect(models().at(-1)).toEqual(['sonnet', undefined]);
+        // Chosen in Agentico for the project and the agent: the next run takes it, the package unchanged.
+        runtime.choices.set('acme', 'acme/site', { analyst: { provider: 'claude-code', model: 'opus', effort: 'high' } });
+        await run(2);
+        expect(models().at(-1)).toEqual(['opus', 'high']);
+        // Another agent, no models of its own, no default of the tenant: the run does not start, and says so.
+        object = { ...object, choice: { project: 'acme/site', agent: 'developer' }, options: undefined };
+        await run(3);
+        expect(applies(calls)[2]!.input.run).toMatchObject({ status: 'error', error: 'no-default' });
+        // The default of the tenant on the runner: its first provider with a model.
+        runtime.defaults.set('acme', 'claude-code', { model: 'haiku', effort: 'low' });
+        await run(4);
+        expect(models().at(-1)).toEqual(['haiku', 'low']);
+        // An object that names no choice keeps the behaviour it had.
+        object = { key: 'acme/site#20', state: ['needs:writer'], input: { issue: '#20' } };
+        await run(5);
+        expect(applies(calls)[4]!.input.run.status).toBe('ok');
+    });
+});

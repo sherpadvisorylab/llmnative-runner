@@ -6,6 +6,7 @@ import { ChatError, chatFilesOf } from './chats.ts';
 import { CompletionError, completionRequestOf, offerOf } from './completions.ts';
 import { contextOf, systemOf } from './launch.ts';
 import { isDefaultProvider, providerDefaultOf } from './defaults.ts';
+import { isProject, projectChoicesOf, tenantDefaultModel } from './choices.ts';
 import { LimitsError } from './limits.ts';
 import { readMachine } from './machine.ts';
 import { CLAUDE_CODE, accountKey } from './providers.ts';
@@ -807,6 +808,26 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                     const defaults = runtime.defaults.set(scope.tenant, provider, value);
                     runtime.deps.log('defaults set', { tenant: scope.tenant, provider, ...(value.model ? { model: value.model } : {}), ...(value.effort ? { effort: value.effort } : {}) });
                     return send(response, 200, { defaults });
+                }
+                throw new HttpError(404, 'not found');
+            }
+            // 2.16 (#11): the models the tenant chose for the agents of its projects (Agentico writes them), and its
+            // default on the runner: read by whoever uses the tenant, set by whoever administers its accounts.
+            if (area === 'choices' && !rest.length) {
+                const scope = scopeOf(request, caller);
+                if (request.method === 'GET') {
+                    need(caller, scope.user ? 'accounts' : 'accounts:tenant');
+                    return send(response, 200, { projects: runtime.choices.of(scope.tenant), default: tenantDefaultModel(runtime.defaults.of(scope.tenant)) });
+                }
+                if (request.method === 'PUT') {
+                    need(caller, 'accounts:tenant');
+                    if (scope.user) throw new HttpError(400, 'invalid');
+                    const given = await json(request) as Record<string, unknown>;
+                    const agents = projectChoicesOf(given?.agents ?? {});
+                    if (!isProject(given?.project) || !agents) throw new HttpError(400, 'invalid');
+                    const projects = runtime.choices.set(scope.tenant, given.project, agents);
+                    runtime.deps.log('choices set', { tenant: scope.tenant, project: given.project, agents: Object.keys(agents).length });
+                    return send(response, 200, { projects, default: tenantDefaultModel(runtime.defaults.of(scope.tenant)) });
                 }
                 throw new HttpError(404, 'not found');
             }

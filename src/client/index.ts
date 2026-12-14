@@ -230,6 +230,10 @@ export type RunnerRunEvent = { seq: number; at: string } & (
 /** The default of a provider for a tenant (2.4). */
 export type RunnerProviderDefault = { model?: string; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' };
 export type RunnerDefaults = Record<string, RunnerProviderDefault>;
+/** 2.16: the model chosen for an agent of a project. */
+export type RunnerModelChoice = { provider: string; model: string; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' };
+/** 2.16: the choices of a tenant (project → agent → choice) and its default on the runner (null: none). */
+export type RunnerChoices = { projects: Record<string, Record<string, RunnerModelChoice>>; default: RunnerModelChoice | null };
 /** The context of a launch (2.3): a few short fields (organization, project, memory, runId…), passed to the harness and the log. */
 export type RunnerLaunchContext = Record<string, string | number | boolean>;
 /** `context` and `system` (2.3): where the work is, and the system prompt apart from the message. */
@@ -442,6 +446,16 @@ export class RunnerClient {
         get: async (): Promise<RunnerDefaults> => (await this.request<{ defaults: RunnerDefaults }>('GET', '/v1/defaults')).defaults,
         /** Sets the default of a provider (who administers the accounts of the tenant); empty takes it away. */
         set: async (provider: string, value: RunnerProviderDefault): Promise<RunnerDefaults> => (await this.request<{ defaults: RunnerDefaults }>('PUT', `/v1/defaults/${encodeURIComponent(provider)}`, value)).defaults,
+    };
+
+    /**
+     * 2.16 (#11): the models the tenant chose for the agents of its projects, which a workflow resolves when a run starts,
+     * and its default on the runner (the first provider of its defaults with a model).
+     */
+    readonly choices = {
+        get: async (): Promise<RunnerChoices> => this.request('GET', '/v1/choices'),
+        /** Sets the choices of a project (they replace its own; none takes them away): who administers the tenant. */
+        set: async (project: string, agents: Record<string, RunnerModelChoice>): Promise<RunnerChoices> => this.request('PUT', '/v1/choices', { project, agents }),
     };
 
     readonly accounts = {
@@ -716,7 +730,7 @@ async function errorOf(response: Response): Promise<string> {
 // ── For the backend of a host ───────────────────────────────────────────────────────────────────────────────
 
 /** The routes the people of a tenant may reach through the backend of the host: never the platform ones. */
-const PERSON_ROUTES = /^\/v1\/(info|models|complete|defaults|accounts(\/[A-Za-z0-9_.:-]+){0,3}|chats(\/[a-f0-9]{8}(\/(messages|stop|calls\/[a-f0-9]{12}))?)?)$/;
+const PERSON_ROUTES = /^\/v1\/(info|models|complete|defaults|choices|accounts(\/[A-Za-z0-9_.:-]+){0,3}|chats(\/[a-f0-9]{8}(\/(messages|stop|calls\/[a-f0-9]{12}))?)?)$/;
 
 export type RunnerProxyTarget = {
     /** The address of the runner of this tenant. */

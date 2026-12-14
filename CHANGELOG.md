@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.16.0] - 2026-12-14
+
+### Added
+- The model of an agent of a workflow resolved when its run starts (runner #11). `GET|PUT /v1/choices` keeps, for each
+  project of the tenant, the model and effort chosen for each of its agents (`{ project, agents: { <agent>: { provider,
+  model, effort? } } }`; none takes the project away), written by who administers the tenant (`accounts:tenant`), read
+  by who uses it; saved in `choices.json` beside its defaults. Both answer the `default` of the tenant too: the first
+  provider of its defaults with a model. Client `choices.get()`, `choices.set(project, agents)`.
+- An object of `select` may say `choice: { project, agent }`: its run takes the choice of the project for the agent
+  first (then the models of the object, for when that one is out of credit), else the models of the object, else the
+  default of the tenant. With nothing the run does not start and `apply` gets `no-default`. An object without
+  `choice` runs as before.
+
 ## [2.15.0] - 2026-12-14
 
 ### Added

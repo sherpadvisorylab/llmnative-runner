@@ -25,6 +25,7 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { isAgent, isProject, ModelChoices, tenantDefaultModel, type ChoiceKey } from './choices.ts';
 import { cronMatches, isTimeZone, parseCron, partsIn } from './cron.ts';
 import { FULL_NAME, PackageStore, type ActivePackages, type PackageSnapshot, type TenantPackages, type WorkflowManifest, type WorkflowRules, type WorkflowTrigger } from './packages.ts';
 import { runModelsOf, type PackageRunner, type PreparedContainer, type RunModel, type RunResult, type RunScope } from './run.ts';
@@ -88,7 +89,15 @@ export type WorkflowObject = {
     key: string; state?: string | string[]; input: Record<string, unknown>; route?: { agent: string; command?: string }; priority?: number;
     /** 2.11: `provider` and `models` too, as in the request of a run. */
     group?: string; options?: { provider?: string; model?: string; effort?: string; models?: RunModel[] };
+    /**
+     * 2.16 (#11): the project and the agent whose model its run takes, resolved when it starts: the choice of the project
+     * for the agent, then `options`, then the default of the tenant; with nothing, the run does not start (`no-default`).
+     */
+    choice?: ChoiceKey;
 };
+
+/** What an object's run starts with: its options, resolved (2.16); `null`: it names a choice and nothing resolves. */
+type ResolvedOptions = WorkflowObject['options'] | null;
 
 /** A step under way, kept until `apply` has run. */
 type Step = {
@@ -195,6 +204,8 @@ function writeJsonFile(file: string, value: unknown) {
 export class Workflows {
     private readonly deps: WorkflowsDeps;
     private readonly now: () => number;
+    /** 2.16: the models the tenants chose for the agents of their projects. */
+    private readonly choices: ModelChoices;
     private readonly rate = new Map<string, { minute: number; count: number }>();
     private readonly fired = new Map<string, string>();
     private readonly pending = new Set<Promise<unknown>>();
@@ -206,6 +217,28 @@ export class Workflows {
     constructor(deps: WorkflowsDeps) {
         this.deps = deps;
         this.now = deps.now ?? (() => Date.now());
+        this.choices = new ModelChoices(deps.dataDir);
+    }
+
+    /**
+     * 2.16 (#11): the options a run of an object starts with. An object that names a choice: the choice of its project for
+     * the agent first (then the models it carries, for when that one is out of credit); without one, the models it
+     * carries; without those, the default of the tenant; none: null. An object without a choice: its options as they are.
+     */
+    private optionsFor(tenant: string, object: WorkflowObject, scope?: RunScope): ResolvedOptions {
+        const own = object.options;
+        if (!object.choice) return own;
+        const chosen = this.choices.find(tenant, object.choice);
+        if (chosen) {
+            const first: RunModel = { provider: chosen.provider, model: chosen.model, ...(chosen.effort ?? own?.effort ? { effort: chosen.effort ?? own!.effort! } : {}) };
+            const rest = (own?.models ?? []).filter((item) => item.provider !== first.provider || item.model !== first.model);
+            return { models: [first, ...rest].slice(0, 10), ...(first.effort ? { effort: first.effort } : {}) };
+        }
+        if (own?.models?.length || own?.model) return own;
+        const fallback = tenantDefaultModel(scope?.defaults ?? this.deps.scopeOf(tenant, '')?.defaults ?? {});
+        if (!fallback) return null;
+        const effort = own?.effort ?? fallback.effort;
+        return { models: [{ provider: fallback.provider, model: fallback.model, ...(effort ? { effort } : {}) }], ...(effort ? { effort } : {}) };
     }
 
     // ── files ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -617,9 +650,11 @@ export class Workflows {
                 ...(typeof item.options.model === 'string' && item.options.model && item.options.model.length <= 120 ? { model: item.options.model } : {}),
                 ...(typeof item.options.effort === 'string' && EFFORTS.includes(item.options.effort) ? { effort: item.options.effort } : {}),
             } : {};
+            // 2.16: the project and agent whose choice its run takes.
+            const choice = object(item.choice) && isProject(item.choice.project) && isAgent(item.choice.agent) ? { project: item.choice.project, agent: item.choice.agent } : undefined;
             objects.push({
                 key: item.key, input: item.input, ...(state !== undefined ? { state } : {}), ...(route ? { route } : {}), ...(typeof item.priority === 'number' ? { priority: item.priority } : {}),
-                ...(group ? { group } : {}), ...(Object.keys(options).length ? { options } : {}),
+                ...(group ? { group } : {}), ...(Object.keys(options).length ? { options } : {}), ...(choice ? { choice } : {}),
             });
         }
         // 2.15: the rules of the tenant over the manifest's.
@@ -744,10 +779,13 @@ export class Workflows {
         const session = `w${createHash('sha256').update(`${workflow}|${step.object.key}`).digest('hex').slice(0, 40)}`;
         let record: RunRecord;
         try {
+            // 2.16: the model resolved now, as the tenant chose it for the project; nothing to run with, no run.
+            const options = this.optionsFor(tenant, step.object, scope);
+            if (options === null) throw new Error('no-default');
             record = this.deps.runs.submit({
                 kind: 'agent', name: step.agent, ...(step.command ? { command: step.command } : {}), input: step.object.input,
                 // 2.10: the model of the object, among those of the tenant.
-                ...(step.object.options ? { options: step.object.options } : {}),
+                ...(options ? { options } : {}),
             }, scope, {
                 writes: hold === false ? 'auto' : 'hold',
                 ...(Array.isArray(hold) ? { holdTools: hold.map((tool) => PackageStore.toolName(snapshot.record.owner, tool)) } : {}),
@@ -854,7 +892,7 @@ export class Workflows {
         }
         const manifest = snapshot?.manifest;
         // 2.11: out of credit, another of its models with credit: the object again at once, as a chain, up to `maxSteps`.
-        if (noCredit && manifest && step.step < manifest.rules.maxSteps && this.hasCredit(tenant, workflow, step.object.options?.models)) {
+        if (noCredit && manifest && step.step < manifest.rules.maxSteps && this.hasCredit(tenant, workflow, this.optionsFor(tenant, step.object)?.models)) {
             this.deps.log('workflow run out of credit, launched again', { tenant, workflow, object: step.object.key });
             const route = step.agent.includes('/') ? step.agent.split('/').slice(1).join('/') : step.agent;
             await this.launch(tenant, workflow, step.trigger, { type: 'credit', object: step.object.key, agent: route, ...(result.until ? { until: result.until } : {}) }, { key: step.object.key, agent: route, step: step.step + 1 })
