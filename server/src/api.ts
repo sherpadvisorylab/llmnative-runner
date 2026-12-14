@@ -46,6 +46,7 @@ import type { Runtime } from './runtime.ts';
 //   GET|PUT /v1/tenant/packages/<tool|workflow>/<owner>/<name>/config  (tenant, packages:tenant) its configuration
 //   GET  /v1/tenant/workflows[/<owner>/<name>]           (tenant, packages:tenant) 2.9: the workflows, their triggers
 //   GET|PUT /v1/tenant/workflows/<owner>/<name>/schedules  (tenant, packages:tenant) 2.9: its times and their zone
+//   GET|PUT /v1/tenant/workflows/<owner>/<name>/rules      (tenant, packages:tenant) 2.15: runMinutes, failuresToError, maxPerGroup
 //   POST /v1/tenant/workflows/<o>/<n>/webhooks/<trigger>/rotate  (tenant, packages:tenant) 2.9: a new address
 //   POST /v1/tenant/workflows/<o>/<n>/applies/<run>/approve|reject  (tenant, run) 2.9: an `apply` waiting for a person
 //   GET|PUT /v1/platform/notify                          (platform of an app) 2.9: where it hears of the runs of its workflows
@@ -600,6 +601,12 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
             need(caller, 'packages:tenant');
             if (request.method === 'GET') return send(response, 200, { schedules: runtime.workflows.schedules(scope.tenant, workflow) });
             if (request.method === 'PUT') return send(response, 200, { schedules: runtime.workflows.setSchedules(scope.tenant, workflow, await json(request)) });
+        }
+        // 2.15: the rules the tenant may change (instead of the manifest's).
+        if (what === 'rules' && !id) {
+            need(caller, 'packages:tenant');
+            if (request.method === 'GET') return send(response, 200, { rules: runtime.workflows.rules(scope.tenant, workflow) });
+            if (request.method === 'PUT') return send(response, 200, { rules: runtime.workflows.setRules(scope.tenant, workflow, await json(request)) });
         }
         if (what === 'webhooks' && id && action === 'rotate' && parts.length === 5 && request.method === 'POST') {
             need(caller, 'packages:tenant');

@@ -617,6 +617,59 @@ describe('workflows (2.10)', () => {
         expect(applies(calls)[0]!.input).toMatchObject({ run: { status: 'error', error: 'run-timeout' }, onError: 'status:blocked' });
     });
 
+    it('2.15: the tenant sets runMinutes and failuresToError of its own: a run past its minutes stopped, applied onError at its count', async () => {
+        const calls: Array<{ hook: string; input: any }> = [];
+        const { runtime, call, acme, ready, runs } = await start({ hook: github(calls), minuteMs: 100, harness: async ({ stopped }) => { await stopped; return ''; } });
+        await ready(workflow({ rules: { onError: 'status:blocked', claimMinutes: 30 } }));
+        const path = '/v1/tenant/workflows/cms/issues/rules';
+        expect((await call('GET', path, { key: acme })).json.rules).toEqual({
+            runMinutes: null, failuresToError: 1, maxPerGroup: null,
+            source: { runMinutes: 'manifest', failuresToError: 'manifest', maxPerGroup: 'manifest' },
+            manifest: { runMinutes: null, failuresToError: 1, maxPerGroup: null }, claimMinutes: 30,
+        });
+        // Wrong: refused whole, with the reasons; runMinutes never past a claim.
+        const wrong = await call('PUT', path, { key: acme, body: { runMinutes: 31, failuresToError: 0, maxPerGroup: 1.5, claimMinutes: 5 } });
+        expect(wrong.status).toBe(400);
+        expect(wrong.json.problems).toHaveLength(4);
+        const set = await call('PUT', path, { key: acme, body: { runMinutes: 1, failuresToError: 2 } });
+        expect(set.json.rules).toMatchObject({ runMinutes: 1, failuresToError: 2, source: { runMinutes: 'tenant', failuresToError: 'tenant', maxPerGroup: 'manifest' } });
+        expect((await call('GET', '/v1/tenant/workflows/cms/issues', { key: acme })).json.rules).toMatchObject({ runMinutes: 1, failuresToError: 2 });
+        const once = async (count: number) => {
+            await call('POST', '/v1/run', { key: acme, body: { kind: 'workflow', name: 'cms/issues', input: {} } });
+            const list = await until(runs, (all) => all.length === count && all.every((run) => run.status === 'error'));
+            expect(list[count - 1]!.result).toMatchObject({ status: 'error', error: 'run-timeout' });
+            await wait(100);
+            await runtime.workflows.idle();
+        };
+        // The first stopped at its minute: under its count, released without apply.
+        await once(1);
+        expect(applies(calls)).toHaveLength(0);
+        // The second: apply with onError.
+        await once(2);
+        await until(() => applies(calls).length, (count) => count === 1);
+        expect(applies(calls)[0]!.input).toMatchObject({ run: { status: 'error', error: 'run-timeout' }, onError: 'status:blocked', failures: 2 });
+        // null: the manifest's again.
+        const back = await call('PUT', path, { key: acme, body: { runMinutes: null, failuresToError: null } });
+        expect(back.json.rules).toMatchObject({ runMinutes: null, failuresToError: 1, source: { runMinutes: 'manifest', failuresToError: 'manifest' } });
+    });
+
+    it('2.15: maxPerGroup of the tenant where the manifest has none', async () => {
+        let release: () => void = () => undefined;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        const item = (key: string) => ({ key, group: 'acme/site', state: ['needs:writer'], input: { issue: key } });
+        const calls: Array<{ hook: string; input: any }> = [];
+        const { runtime, call, acme, ready, runs } = await start({ hook: github(calls, () => [item('acme/site#1'), item('acme/site#2')]), harness: async () => { await gate; return '{"pages":1}'; } });
+        await ready(workflow({ rules: { onError: 'status:blocked' } }));
+        await call('PUT', '/v1/tenant/workflows/cms/issues/rules', { key: acme, body: { maxPerGroup: 1 } });
+        const first = (await call('POST', '/v1/run', { key: acme, body: { kind: 'workflow', name: 'cms/issues', input: {} } })).json;
+        expect(first.launched.map((entry: any) => entry.key)).toEqual(['acme/site#1']);
+        expect(first.skipped).toEqual([{ key: 'acme/site#2', reason: 'group' }]);
+        release();
+        await until(runs, (list) => list.length === 1 && list[0]!.status === 'ok');
+        await until(() => applies(calls).length, (count) => count === 1);
+        await runtime.workflows.idle();
+    });
+
     it('AC7: the model and effort select gives an object reach its run', async () => {
         const calls: Array<{ hook: string; input: any }> = [];
         const { runtime, call, acme, ready, runs, execs } = await start({

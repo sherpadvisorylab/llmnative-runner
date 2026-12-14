@@ -16,6 +16,8 @@
 //   …/schedules.json                                    the times of the tenant (instead of the manifest's) and its zone
 //   …/steps/<runId>.json                                a step under way: event, object, route (it survives a restart)
 //   …/failures.json                                     2.10: the failed runs in a row of each object (rules.failuresToError)
+//   …/rules.json                                        2.15: the rules of the tenant (instead of the manifest's): runMinutes,
+//                                                       failuresToError, maxPerGroup
 //
 // 2.10 (runner #7, phase R4): `prepare` gives the container of the agent a repository and variables (never kept: not in
 // a step, an event, a log); `group` and `rules.maxPerGroup` keep the runs of a group few; `rules.failuresToError`
@@ -24,7 +26,7 @@ import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { cronMatches, isTimeZone, parseCron, partsIn } from './cron.ts';
-import { FULL_NAME, PackageStore, type ActivePackages, type PackageSnapshot, type TenantPackages, type WorkflowManifest, type WorkflowTrigger } from './packages.ts';
+import { FULL_NAME, PackageStore, type ActivePackages, type PackageSnapshot, type TenantPackages, type WorkflowManifest, type WorkflowRules, type WorkflowTrigger } from './packages.ts';
 import { runModelsOf, type PackageRunner, type PreparedContainer, type RunModel, type RunResult, type RunScope } from './run.ts';
 import { offerOf } from './completions.ts';
 import { RunService, type RunOrigin, type RunRecord } from './runs.ts';
@@ -121,6 +123,27 @@ export type WorkflowView = {
     config: { fields: Array<{ name: string; label?: string; secret: boolean; required: boolean; given: boolean }>; missing: string[] };
     /** Runs whose `apply` waits for a person (`rules.approveApply`). */
     pendingApplies: Array<{ runId: string; key: string; agent: string }>;
+    /** 2.15: the rules a tenant may change, as they hold for it. */
+    rules: WorkflowRulesView;
+};
+
+/** 2.15: the rules of a workflow a tenant may change, for it (instead of the manifest's). */
+export const TENANT_RULES = ['runMinutes', 'failuresToError', 'maxPerGroup'] as const;
+export type TenantRule = typeof TENANT_RULES[number];
+export type TenantRules = Partial<Record<TenantRule, number>>;
+
+/**
+ * 2.15: the rules of a workflow as they hold for a tenant: how long a run may last (minutes; null: no limit), the failed
+ * runs in a row before `onError`, the runs at once in a group (null: no limit); where each comes from; the manifest's;
+ * `claimMinutes`, the most `runMinutes` may be.
+ */
+export type WorkflowRulesView = {
+    runMinutes: number | null;
+    failuresToError: number;
+    maxPerGroup: number | null;
+    source: Record<TenantRule, 'tenant' | 'manifest'>;
+    manifest: { runMinutes: number | null; failuresToError: number; maxPerGroup: number | null };
+    claimMinutes: number;
 };
 
 export class WorkflowError extends Error {
@@ -389,6 +412,7 @@ export class Workflows {
             triggers: active ? this.triggerViews(tenant, workflow, snapshot) : snapshot.manifest.triggers.map((trigger) => ({ id: trigger.id, type: trigger.type, enabled: false })),
             config: this.deps.tenants.configView(tenant, workflow, snapshot.manifest.config),
             pendingApplies: this.steps(tenant, workflow).filter((step) => step.status === 'awaiting-apply').map((step) => ({ runId: step.runId, key: step.object.key, agent: step.agent })),
+            rules: this.rulesView(tenant, workflow, snapshot.manifest),
         };
     }
 
@@ -423,6 +447,69 @@ export class Workflows {
 
     schedules(tenant: string, workflow: string): WorkflowTriggerView[] {
         return this.triggerViews(tenant, workflow, this.activeSnapshot(tenant, workflow)).filter((trigger) => trigger.type === 'schedule');
+    }
+
+    // ── 2.15: the rules of the tenant ───────────────────────────────────────────────────────────────────
+
+    private ownRules(tenant: string, workflow: string): TenantRules {
+        const saved = readJson<Record<string, unknown>>(join(this.dir(tenant, workflow), 'rules.json'), {});
+        const kept: TenantRules = {};
+        for (const rule of TENANT_RULES) if (typeof saved[rule] === 'number') kept[rule] = saved[rule] as number;
+        return kept;
+    }
+
+    /** The rules of a workflow as they hold for a tenant: its own over the manifest's (runMinutes never past a claim). */
+    rulesFor(tenant: string, workflow: string, manifest: WorkflowManifest): WorkflowRules {
+        const own = this.ownRules(tenant, workflow);
+        const runMinutes = own.runMinutes !== undefined ? Math.min(own.runMinutes, manifest.rules.claimMinutes) : manifest.rules.runMinutes;
+        const maxPerGroup = own.maxPerGroup ?? manifest.rules.maxPerGroup;
+        return {
+            ...manifest.rules,
+            failuresToError: own.failuresToError ?? manifest.rules.failuresToError,
+            ...(runMinutes !== undefined ? { runMinutes } : {}),
+            ...(maxPerGroup !== undefined ? { maxPerGroup } : {}),
+        };
+    }
+
+    private rulesView(tenant: string, workflow: string, manifest: WorkflowManifest): WorkflowRulesView {
+        const own = this.ownRules(tenant, workflow);
+        const rules = this.rulesFor(tenant, workflow, manifest);
+        return {
+            runMinutes: rules.runMinutes ?? null,
+            failuresToError: rules.failuresToError,
+            maxPerGroup: rules.maxPerGroup ?? null,
+            source: Object.fromEntries(TENANT_RULES.map((rule) => [rule, own[rule] !== undefined ? 'tenant' : 'manifest'])) as WorkflowRulesView['source'],
+            manifest: { runMinutes: manifest.rules.runMinutes ?? null, failuresToError: manifest.rules.failuresToError, maxPerGroup: manifest.rules.maxPerGroup ?? null },
+            claimMinutes: manifest.rules.claimMinutes,
+        };
+    }
+
+    rules(tenant: string, workflow: string): WorkflowRulesView {
+        return this.rulesView(tenant, workflow, this.activeSnapshot(tenant, workflow).manifest);
+    }
+
+    /**
+     * The rules of a workflow for the tenant: a whole number of its own, `null` (the manifest's again); those not given
+     * stay. runMinutes 1 to `claimMinutes`, failuresToError 1-20, maxPerGroup 1-100; anything wrong: refused whole.
+     */
+    setRules(tenant: string, workflow: string, given: unknown): WorkflowRulesView {
+        const { manifest } = this.activeSnapshot(tenant, workflow);
+        if (!object(given)) throw new WorkflowError('invalid', 400);
+        const bounds: Record<TenantRule, [number, number]> = { runMinutes: [1, manifest.rules.claimMinutes], failuresToError: [1, 20], maxPerGroup: [1, 100] };
+        const problems = Object.keys(given).filter((rule) => !(TENANT_RULES as readonly string[]).includes(rule)).map((rule) => `${rule}: not a rule a tenant may change (${TENANT_RULES.join(', ')})`);
+        const own = this.ownRules(tenant, workflow);
+        for (const rule of TENANT_RULES) {
+            if (!(rule in given)) continue;
+            const value = given[rule];
+            const [min, max] = bounds[rule];
+            if (value === null) delete own[rule];
+            else if (typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max) own[rule] = value;
+            else problems.push(`${rule}: a whole number from ${min} to ${max}, or null`);
+        }
+        if (problems.length) throw new WorkflowError('invalid', 400, problems);
+        writeJsonFile(join(this.dir(tenant, workflow), 'rules.json'), own);
+        this.deps.log('workflow rules set', { tenant, workflow, ...own });
+        return this.rulesView(tenant, workflow, manifest);
     }
 
     // ── triggers ──────────────────────────────────────────────────────────────────────────────────────────
@@ -535,6 +622,8 @@ export class Workflows {
                 ...(group ? { group } : {}), ...(Object.keys(options).length ? { options } : {}),
             });
         }
+        // 2.15: the rules of the tenant over the manifest's.
+        const rules = this.rulesFor(tenant, workflow, manifest);
         const ordered = (chain ? objects.filter((item) => item.key === chain.key) : objects).sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
         const steps: Array<Omit<Step, 'runId'>> = [];
         for (const [index, item] of ordered.entries()) {
@@ -556,7 +645,7 @@ export class Workflows {
                 continue;
             }
             // 2.10: a group full (as many runs as `rules.maxPerGroup`) waits for the next event or time.
-            if (item.group && manifest.rules.maxPerGroup !== undefined && this.inGroup(tenant, workflow, item.group, item.key) >= manifest.rules.maxPerGroup) {
+            if (item.group && rules.maxPerGroup !== undefined && this.inGroup(tenant, workflow, item.group, item.key) >= rules.maxPerGroup) {
                 done.skipped.push({ key: item.key, reason: 'group' });
                 continue;
             }
@@ -649,6 +738,8 @@ export class Workflows {
         const { manifest } = snapshot;
         const { tenant, workflow } = step;
         const hold = manifest.rules.holdWrites;
+        // 2.15: how long a run may last, the tenant's over the manifest's.
+        const runMinutes = this.rulesFor(step.tenant, step.workflow, manifest).runMinutes;
         const origin: RunOrigin = { workflow, trigger: step.trigger, object: step.object.key, step: step.step };
         const session = `w${createHash('sha256').update(`${workflow}|${step.object.key}`).digest('hex').slice(0, 40)}`;
         let record: RunRecord;
@@ -663,7 +754,7 @@ export class Workflows {
                 origin,
                 session,
                 ...(prepared ? { prepared } : {}),
-                ...(manifest.rules.runMinutes ? { timeoutMs: manifest.rules.runMinutes * (this.deps.minuteMs ?? 60_000) } : {}),
+                ...(runMinutes ? { timeoutMs: runMinutes * (this.deps.minuteMs ?? 60_000) } : {}),
             });
         } catch (error) {
             const runId = RunService.newId();
@@ -737,7 +828,7 @@ export class Workflows {
         // 2.10: under `rules.failuresToError` failures in a row the object is released as it is, to be tried again at
         // the next event; at that many `apply` gets `onError`, and the count starts again. A run that went well ends it.
         const failures = noCredit ? 0 : this.countFailure(tenant, workflow, step.object.key, failed);
-        const threshold = snapshot?.manifest.rules.failuresToError ?? 1;
+        const threshold = snapshot ? this.rulesFor(tenant, workflow, snapshot.manifest).failuresToError : 1;
         if (failed && failures < threshold) {
             rmSync(this.stepFile(tenant, workflow, step.runId), { force: true });
             this.release(tenant, workflow, step.object.key, step.runId);

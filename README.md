@@ -117,6 +117,11 @@ organization switches a workflow on with its agents, tools and configuration (`s
 hand. The app that owns a workflow hears of its runs at its address (`setNotify({ url })`: a POST signed with HMAC,
 tried again) and catches up with `runs({ origin: 'workflow', since })`. Settings: `WEBHOOKS_PER_MINUTE` (60).
 
+**2.15: the rules of a workflow for a tenant.** `PUT /v1/tenant/workflows/<owner>/<name>/rules` sets how long a run
+may last (`runMinutes`, up to `claimMinutes`), the failed runs in a row before `onError` (`failuresToError`) and the runs
+at once in a group (`maxPerGroup`) for the tenant, over the manifest's, from the next run; `null` puts the manifest's
+back. `GET` (and `rules` in the view of the workflow) says those in force and where each comes from.
+
 **2.14: the limits of the machine from the platform.** `PUT /v1/platform/limits` (a platform key) sets `maxRuns`,
 `agentMemory` (`512m`, `3g`) and `agentCpus` (in halves) without SSH nor restart: they hold for the next agents, saved
 in `limits.json` of the volume over `MAX_RUNS`, `AGENT_MEMORY` and `AGENT_CPUS`; `null` goes back to the environment.

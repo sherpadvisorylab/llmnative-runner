@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.15.0] - 2026-12-14
+
+### Added
+- The rules of a workflow for a tenant (agentico #44): `GET|PUT /v1/tenant/workflows/<owner>/<name>/rules`
+  (`packages:tenant`) with `runMinutes` (1 to `claimMinutes`), `failuresToError` (1-20) and `maxPerGroup` (1-100). Saved
+  in `rules.json` of the workflow of the tenant, they win over the manifest's from the next run; `null` puts the
+  manifest's back. Wrong values: 400 `invalid` with `problems`, nothing saved. The view of a workflow says `rules`, each
+  with its `source` (`tenant`, `manifest`), the manifest's and `claimMinutes`. Client `workflowRules(name)`,
+  `setWorkflowRules(name, patch)`.
+
 ## [2.14.0] - 2026-12-14
 
 ### Added

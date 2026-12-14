@@ -145,7 +145,24 @@ export type RunnerWorkflowTriggerView = { id: string; type: RunnerWorkflowTrigge
 export type RunnerWorkflowView = {
     name: string; version: string; label: string; active: boolean; triggers: RunnerWorkflowTriggerView[]; config: RunnerToolConfigView;
     pendingApplies: Array<{ runId: string; key: string; agent: string }>;
+    /** 2.15: the rules the tenant may change, as they hold for it. */
+    rules?: RunnerWorkflowRules;
 };
+/**
+ * 2.15: the rules of a workflow for a tenant: how long a run may last (minutes; null: no limit), the failed runs in a row
+ * before `onError`, the runs at once in a group (null: no limit); where each comes from; the manifest's; `claimMinutes`,
+ * the most `runMinutes` may be.
+ */
+export type RunnerWorkflowRules = {
+    runMinutes: number | null;
+    failuresToError: number;
+    maxPerGroup: number | null;
+    source: Record<'runMinutes' | 'failuresToError' | 'maxPerGroup', 'tenant' | 'manifest'>;
+    manifest: { runMinutes: number | null; failuresToError: number; maxPerGroup: number | null };
+    claimMinutes: number;
+};
+/** 2.15: a whole number of the tenant, `null` the manifest's again; a rule left out stays. */
+export type RunnerWorkflowRulesPatch = { runMinutes?: number | null; failuresToError?: number | null; maxPerGroup?: number | null };
 /** 2.9: what a run of a workflow started: a run for each object, or why not. */
 export type RunnerWorkflowLaunch = {
     launched: Array<{ key: string; runId: string; agent: string; command?: string }>;
@@ -526,6 +543,16 @@ export class RunnerClient {
     /** 2.9: the times of a workflow for the tenant. */
     async workflowSchedules(name: string): Promise<RunnerWorkflowTriggerView[]> {
         return (await this.request<{ schedules: RunnerWorkflowTriggerView[] }>('GET', this.workflowPath(name, '/schedules'))).schedules;
+    }
+
+    /** 2.15: the rules of a workflow for the tenant (runMinutes, failuresToError, maxPerGroup). */
+    async workflowRules(name: string): Promise<RunnerWorkflowRules> {
+        return (await this.request<{ rules: RunnerWorkflowRules }>('GET', this.workflowPath(name, '/rules'))).rules;
+    }
+
+    /** 2.15: sets them for the next runs; `null` puts the manifest's back; wrong values: 400 `invalid` with `problems`. */
+    async setWorkflowRules(name: string, patch: RunnerWorkflowRulesPatch): Promise<RunnerWorkflowRules> {
+        return (await this.request<{ rules: RunnerWorkflowRules }>('PUT', this.workflowPath(name, '/rules'), patch)).rules;
     }
 
     /** 2.9: a schedule gets an expression of its own, `false` (off) or `null` (the manifest's again); `timezone` for all. */

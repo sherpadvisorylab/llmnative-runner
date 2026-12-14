@@ -304,6 +304,15 @@ paths:
       summary: (tenant, packages:tenant, 2.9) A schedule gets an expression of its own (5 fields), false (off) or null (the manifest's again); timezone (IANA, null for the manifest's or UTC) for all. A time passed while the runner was stopped is not recovered
       requestBody: { content: { application/json: { schema: { type: object, properties: { timezone: { type: [string, 'null'] }, schedules: { type: object, additionalProperties: { oneOf: [{ type: string }, { const: false }, { type: 'null' }] } } } } } } }
       responses: { '200': { description: '{ schedules }' }, '400': { description: 'invalid (problems)' }, '409': { description: not-active } }
+  /v1/tenant/workflows/{owner}/{name}/rules:
+    parameters: [{ name: owner, in: path, required: true, schema: { type: string } }, { name: name, in: path, required: true, schema: { type: string } }]
+    get:
+      summary: (tenant, packages:tenant, 2.15) The rules the tenant may change, as they hold for it, and where each comes from
+      responses: { '200': { description: '{ rules: { runMinutes, failuresToError, maxPerGroup, source: { …: tenant|manifest }, manifest, claimMinutes } }' }, '409': { description: not-active } }
+    put:
+      summary: (tenant, packages:tenant, 2.15) Rules of the tenant over the manifest's, from the next run; null puts the manifest's back, a rule left out stays
+      requestBody: { content: { application/json: { schema: { type: object, additionalProperties: false, properties: { runMinutes: { type: [integer, 'null'], minimum: 1 }, failuresToError: { type: [integer, 'null'], minimum: 1, maximum: 20 }, maxPerGroup: { type: [integer, 'null'], minimum: 1, maximum: 100 } } } } } }
+      responses: { '200': { description: '{ rules }' }, '400': { description: 'invalid (problems)' }, '409': { description: not-active } }
   /v1/tenant/workflows/{owner}/{name}/webhooks/{trigger}/rotate:
     post:
       summary: (tenant, packages:tenant, 2.9) A new address for a webhook; the old one answers 404 from now

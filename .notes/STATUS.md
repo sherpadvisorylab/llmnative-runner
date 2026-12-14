@@ -2,7 +2,8 @@
 
 | Versione | Stato | Note |
 |---|---|---|
-| 2.14.0 | 🔄 da pubblicare | Issue #10: i limiti della macchina (`maxRuns`, `agentMemory`, `agentCpus`) impostabili dalla piattaforma con `GET\|PUT /v1/platform/limits`, salvati nel volume, senza riavvio; `null` torna all'ambiente. |
+| 2.15.0 | 🔄 da pubblicare | Agentico #44: le regole di un workflow per tenant (`runMinutes`, `failuresToError`, `maxPerGroup`) con `GET\|PUT /v1/tenant/workflows/<o>/<n>/rules`, sopra quelle del manifest; `null` le rimette. |
+| 2.14.0 | ✅ pubblicata | Issue #10: i limiti della macchina (`maxRuns`, `agentMemory`, `agentCpus`) impostabili dalla piattaforma con `GET\|PUT /v1/platform/limits`, salvati nel volume, senza riavvio; `null` torna all'ambiente. |
 | 2.13.1 | ✅ pubblicata | I comandi di un agente opencode come step della run; una run fermata perché muta dice cosa stava facendo (problems). |
 | 2.13.0 | ✅ pubblicata | `MAX_RUNS`: le run di agenti in background alla volta su tutta la macchina (i worker dello studio); le altre aspettano in coda. `load.runs`/`load.maxRuns` nello stato della piattaforma. |
 | 2.12.0 | ✅ pubblicata | Fase R6 (issue #9): `chat: false` nel manifest di un agente, tenuto e nel catalogo: un agente solo per i workflow, che le app non offrono in chat. |
