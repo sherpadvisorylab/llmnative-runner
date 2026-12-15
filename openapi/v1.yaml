@@ -71,7 +71,7 @@ paths:
   /health:
     get:
       security: []
-      summary: Alive, version, how busy (numbers only)
+      summary: Alive, version, how busy (numbers only); 2.18, `image` { repository, version } of a runner built FROM llmnative-runner
       responses: { '200': { description: OK } }
   /v1/pair:
     post:
@@ -145,7 +145,7 @@ paths:
       responses: { '201': { description: '{ code, expiresAt }' } }
   /v1/platform/status:
     get:
-      summary: (platform) Version, load (2.13: load.runs, the agents of the runs at work, and load.maxRuns when MAX_RUNS is set), machine, limits (2.14), tenants
+      summary: (platform) Version (2.18, `image` { repository, version } of a runner built FROM llmnative-runner: its updates take versions of it), load (2.13: load.runs, the agents of the runs at work, and load.maxRuns when MAX_RUNS is set), machine, limits (2.14), tenants
       responses: { '200': { description: OK } }
   /v1/platform/limits:
     get:

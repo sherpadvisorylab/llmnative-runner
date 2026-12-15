@@ -44,12 +44,12 @@ const claudeResult = (text: string) => `${JSON.stringify({ type: 'result', resul
 const servers: Array<{ close: () => void }> = [];
 afterEach(() => { for (const server of servers.splice(0)) server.close(); });
 
-async function start(answer: Answer = () => ({ output: claudeResult('hello') })) {
+async function start(answer: Answer = () => ({ output: claudeResult('hello') }), env: Record<string, string> = {}) {
     const dataDir = mkdtempSync(join(tmpdir(), 'runner-'));
     const fake = fakeHost(answer);
     const lines: Array<Record<string, unknown>> = [];
     const runtime = new Runtime({
-        config: readConfig({ DATA_DIR: dataDir, RUNNER_VERSION: '1.0.0', CONSOLE_DIR: '' }),
+        config: readConfig({ DATA_DIR: dataDir, RUNNER_VERSION: '1.0.0', CONSOLE_DIR: '', ...env }),
         host: fake.host,
         log: (msg, details) => lines.push({ msg, ...details }),
         claude: (file) => new ClaudeAccounts(file, () => { throw new Error('no CLI'); }),
@@ -90,6 +90,16 @@ describe('the runner over HTTP', () => {
         expect((await call('GET', '/health')).json).toMatchObject({ ok: true, version: '1.0.0' });
         expect((await call('GET', '/v1/info')).status).toBe(401);
         expect((await call('GET', '/v1/info', { key: 'rk_wrongwrongwrongwrongwrong' })).status).toBe(401);
+    });
+
+    it('2.18 (#13): a runner built FROM this one says its image, in /health and in the status', async () => {
+        const { call, platformKey } = await start(undefined, { RUNNER_IMAGE: 'ghcr.io/acme/app-runner', RUNNER_IMAGE_VERSION: '0.75.0' });
+        const image = { repository: 'ghcr.io/acme/app-runner', version: '0.75.0' };
+        expect((await call('GET', '/health')).json).toMatchObject({ ok: true, version: '1.0.0', image });
+        expect((await call('GET', '/v1/platform/status', { key: platformKey })).json).toMatchObject({ version: '1.0.0', image });
+        // The image of llmnative-runner: no image said.
+        const plain = await start();
+        expect((await plain.call('GET', '/health')).json.image).toBeUndefined();
     });
 
     it('pairing gives a platform key that manages tenants; a project key cannot', async () => {

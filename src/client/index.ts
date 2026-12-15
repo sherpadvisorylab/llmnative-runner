@@ -58,8 +58,13 @@ const scopeOf = (scope?: RunnerPlatformScope) => (typeof scope === 'string' ? { 
 /** An update of the runner by itself (2.5): running, done, or failed with why (the previous version back). */
 export type RunnerUpdate = { status: 'running' | 'done' | 'failed'; from: string; to: string; at: string; error?: 'pull' | 'unhealthy' | 'start' };
 
+/** 2.18 (#13): the image of a runner built FROM llmnative-runner, with its own releases (`version`: its, not the base's). */
+export type RunnerImage = { repository: string; version: string };
+
 export type RunnerStatus = {
     version: string;
+    /** 2.18: a runner built FROM llmnative-runner: its image; its updates take versions of it. */
+    image?: RunnerImage;
     agentImage: string;
     /** 2.5: whether it can update itself (a compose install), and how its last update went. */
     updatable?: boolean;
@@ -95,7 +100,7 @@ export type RunnerLimitsPatch = { maxRuns?: number | null; agentMemory?: string 
 export type RunnerPairingRequest = { request: string; code: string; approveUrl: string; expiresAt: string; interval: number };
 export type RunnerPairingPoll = { status: 'pending' | 'denied' | 'expired' } | { status: 'approved'; key: string; record: RunnerKey; version: string };
 export type RunnerPairingRequestView = { code: string; name: string; app?: string; project?: string; from?: string; createdAt: string; expiresAt: string };
-export type RunnerHealth = { ok: boolean; version: string; chats: number; answering: number; completions: number; maxChats: number; tools?: number };
+export type RunnerHealth = { ok: boolean; version: string; image?: RunnerImage; chats: number; answering: number; completions: number; maxChats: number; tools?: number };
 
 // ── Packages (2.7) ─────────────────────────────────────────────────────────────────────────────────────────
 export type RunnerPackageKind = 'agent' | 'tool' | 'workflow';

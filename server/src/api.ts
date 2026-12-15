@@ -206,6 +206,8 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
         if (what === 'status' && !id && request.method === 'GET') {
             return send(response, 200, {
                 version: runtime.config.version,
+                // 2.18 (#13): a runner built FROM this one: its image and the version its updates take.
+                ...(runtime.config.image ? { image: runtime.config.image } : {}),
                 agentImage: runtime.config.agentImage,
                 ...(runtime.config.publicUrl ? { url: runtime.config.publicUrl } : {}),
                 load: runtime.load(),
@@ -658,7 +660,8 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
             if (request.method === 'GET' && path === '/health') {
                 // Public and numbers only: a guide in a browser checks it from another origin.
                 response.setHeader('access-control-allow-origin', '*');
-                return send(response, 200, { ok: true, version: runtime.config.version, ...runtime.load() });
+                // 2.18 (#13): the image of a runner built FROM this one, and its version (what an update checks).
+                return send(response, 200, { ok: true, version: runtime.config.version, ...(runtime.config.image ? { image: runtime.config.image } : {}), ...runtime.load() });
             }
             if (request.method === 'GET' && (path === '/' || path === '/console')) {
                 response.writeHead(302, { location: '/console/' });

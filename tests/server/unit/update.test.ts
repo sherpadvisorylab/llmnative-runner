@@ -56,6 +56,18 @@ describe('an update', () => {
         expect(await updater(docker.run, dataDir).start('2.5.1', false)).toEqual({ ok: false, error: 'running' });
     });
 
+    it('2.18 (#13): a runner built FROM this one: the version of its image, in its variable, no agent image pulled', async () => {
+        const docker = fakeDocker();
+        const derived = new Updater({
+            dataDir: mkdtempSync(join(tmpdir(), 'update-')), version: '0.74.0', container: 'runner-1', variable: 'APP_RUNNER_VERSION', port: 8080, run: docker.run, log: () => {},
+            now: () => Date.UTC(2026, 11, 3, 12),
+        });
+        expect(await derived.start('0.74.0', false)).toEqual({ ok: false, error: 'same' });
+        expect(await derived.start('0.75.0', false)).toMatchObject({ ok: true, outcome: { from: '0.74.0', to: '0.75.0' } });
+        const args = docker.calls.find((call) => call[0] === 'run')!;
+        expect(args).toEqual(expect.arrayContaining(['-e', 'FROM=0.74.0', '-e', 'TO=0.75.0', '-e', 'VAR=APP_RUNNER_VERSION', '-e', 'AGENT=']));
+    });
+
     it('refused: not a version, the one running, work in progress, an install it cannot update', async () => {
         expect(await updater(fakeDocker().run).start('latest', false)).toEqual({ ok: false, error: 'invalid' });
         expect(await updater(fakeDocker().run).start('2.4.0', false)).toEqual({ ok: false, error: 'same' });
@@ -66,13 +78,15 @@ describe('an update', () => {
 
 // The script itself, run by a real shell with a fake docker and wget: the .env, the outcome, the way back.
 describe.skipIf(process.platform === 'win32' && !process.env.SHELL)('the script of the helper', () => {
-    const scenario = (healthy: boolean) => {
+    // `image`: the new version answers as a runner built FROM this one, its version in `image` (2.18, #13).
+    const scenario = (healthy: boolean, image = false) => {
         const dir = mkdtempSync(join(tmpdir(), 'helper-'));
         const bin = join(dir, 'bin');
         execFileSync('mkdir', ['-p', bin]);
         writeFileSync(join(dir, '.env'), 'RUNNER_DOMAIN=r.example\nRUNNER_VERSION=2.4.0\n');
         writeFileSync(join(bin, 'docker'), '#!/bin/sh\necho "$@" >> "$LOG"\nexit 0\n');
-        writeFileSync(join(bin, 'wget'), `#!/bin/sh\n${healthy ? 'echo \'{"ok":true,"version":"\'"$TO"\'"}\'' : 'echo \'{"ok":true,"version":"2.4.0"}\''}\n`);
+        const answer = image ? 'echo \'{"ok":true,"version":"2.18.0","image":{"repository":"ghcr.io/x/app-runner","version":"\'"$TO"\'"}}\'' : 'echo \'{"ok":true,"version":"\'"$TO"\'"}\'';
+        writeFileSync(join(bin, 'wget'), `#!/bin/sh\n${healthy ? answer : 'echo \'{"ok":true,"version":"2.4.0"}\''}\n`);
         writeFileSync(join(bin, 'sleep'), '#!/bin/sh\nexit 0\n');
         for (const name of ['docker', 'wget', 'sleep']) chmodSync(join(bin, name), 0o755);
         // A failed update exits with 1: what matters is what it left.
@@ -91,6 +105,12 @@ describe.skipIf(process.platform === 'win32' && !process.env.SHELL)('the script 
         expect(run.outcome).toMatchObject({ status: 'done', from: '2.4.0', to: '2.5.0' });
         expect(run.docker).toContain('pull -q ghcr.io/x/agent:2.5.0');
         expect(run.docker).toContain('compose up -d runner');
+    }, 60_000);
+
+    it('2.18 (#13): a runner built FROM this one answers with the new version of its image: done', () => {
+        const run = scenario(true, true);
+        expect(run.env).toContain('RUNNER_VERSION=2.5.0');
+        expect(run.outcome).toMatchObject({ status: 'done', to: '2.5.0' });
     }, 60_000);
 
     it('it does not answer: the previous version back, the outcome failed', () => {

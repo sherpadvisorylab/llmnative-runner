@@ -75,9 +75,11 @@ async function main() {
         // The containers reach this one by its name on the same network; outside Docker, chats run without tools.
         ...(network ? { toolsBase: `http://${hostname()}:${config.port}` } : {}),
         // 2.5: the update by itself, through a helper container (update.ts).
+        // 2.18 (#13): a runner built FROM this one updates to a version of its own image (in its variable, checked in
+        // `image.version` of /health), and its agent image is its own: none pulled here.
         updater: new Updater({
-            dataDir: config.dataDir, version: config.version, container: hostname(), variable: config.updateVariable, port: config.port, log,
-            agentRepository: config.agentImage.replace(/:[^/:]+$/, ''),
+            dataDir: config.dataDir, version: config.image?.version ?? config.version, container: hostname(), variable: config.updateVariable, port: config.port, log,
+            ...(config.image ? {} : { agentRepository: config.agentImage.replace(/:[^/:]+$/, '') }),
         }),
     });
     // The modules of the image (an image FROM llmnative-runner that adds them): each with the runner as it is.

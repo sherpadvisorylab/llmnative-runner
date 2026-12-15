@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.18.0] - 2026-12-16
+
+### Added
+- The image of a runner built FROM llmnative-runner (runner #13). Its Dockerfile declares `RUNNER_IMAGE` (the
+  repository) and `RUNNER_IMAGE_VERSION` (its version), both or none, with `RUNNER_UPDATE_VARIABLE`. `/health` and
+  `GET /v1/platform/status` say `image: { repository, version }`; `version` stays the base's. Client `RunnerImage`, in
+  `RunnerHealth` and `RunnerStatus`.
+
+### Fixed
+- The update by itself of a runner built FROM llmnative-runner could not succeed: it compared, set and checked the
+  version of the base, which the compose of that image does not use (agentico#50). It now takes versions of the
+  image: the one running for `same`, the new one in its variable, checked on `image.version` of `/health`; no agent
+  image of llmnative-runner pulled. The first update to a release built on 2.18 is still done by hand: the helper is
+  the one of the runner running.
+
 ## [2.17.0] - 2026-12-15
 
 ### Added

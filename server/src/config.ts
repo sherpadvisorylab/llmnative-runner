@@ -10,6 +10,11 @@ export interface RunnerConfig {
     version: string;
     /** 2.5: the variable of the version in the .env of the install, which an update sets (an image FROM this one may name its own). */
     updateVariable: string;
+    /**
+     * 2.18 (#13): the image of a runner built FROM this one (RUNNER_IMAGE, RUNNER_IMAGE_VERSION), with its own releases:
+     * what it says it is, and the version an update takes. None: the image of llmnative-runner.
+     */
+    image?: RunnerImage;
     /** Its public address (https://runner.example.com), for what it tells clients. */
     publicUrl?: string;
     /** Chats open at once per tenant, and on the whole runner. */
@@ -55,6 +60,19 @@ const positive = (vars: Vars, name: string, fallback: number) => {
     return value;
 };
 
+/** 2.18 (#13): the image of a runner built FROM llmnative-runner, as it declares it. */
+export type RunnerImage = { repository: string; version: string };
+
+const IMAGE_REPOSITORY = /^[a-z0-9]+([._-][a-z0-9]+)*(:[0-9]+)?(\/[a-z0-9]+([._-][a-z0-9]+)*)+$/;
+const IMAGE_VERSION = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
+
+/** Both or none: a repository without its version (or the other way round) is not an image the runner can update. */
+export function imageOf(env: Vars): { image?: RunnerImage } {
+    const repository = (env.RUNNER_IMAGE ?? '').trim();
+    const version = (env.RUNNER_IMAGE_VERSION ?? '').trim();
+    return IMAGE_REPOSITORY.test(repository) && IMAGE_VERSION.test(version) ? { image: { repository, version } } : {};
+}
+
 export function readConfig(env: Vars = process.env): RunnerConfig {
     const version = env.RUNNER_VERSION || 'dev';
     return {
@@ -63,6 +81,7 @@ export function readConfig(env: Vars = process.env): RunnerConfig {
         updateVariable: /^[A-Z][A-Z0-9_]{0,63}$/.test(env.RUNNER_UPDATE_VARIABLE ?? '') ? env.RUNNER_UPDATE_VARIABLE! : 'RUNNER_VERSION',
         agentImage: env.AGENT_IMAGE || `ghcr.io/sherpadvisorylab/llmnative-runner-agent:${version === 'dev' ? 'latest' : version}`,
         version,
+        ...imageOf(env),
         ...(env.PUBLIC_URL ? { publicUrl: env.PUBLIC_URL.replace(/\/+$/, '') } : {}),
         maxChatsPerTenant: positive(env, 'MAX_CHATS_PER_TENANT', 6),
         modules: (env.RUNNER_MODULES ?? '').split(/[\s,]+/).filter(Boolean),

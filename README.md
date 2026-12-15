@@ -41,6 +41,12 @@ another device): the platform asks the runner (`POST /v1/pair/requests`) and sho
 runner's console (`/console/?approve=<code>`, signed in with the admin token, which the browser can remember),
 checks that the code is the same and approves; the platform gets its platform key by itself.
 
+**An image built FROM the runner (2.18)**, with modules of its own and releases of its own: its Dockerfile declares
+`RUNNER_IMAGE` (its repository, e.g. `ghcr.io/acme/app-runner`), `RUNNER_IMAGE_VERSION` (its version) and
+`RUNNER_UPDATE_VARIABLE` (the variable of its compose that picks the image). `/health` and the status say
+`image: { repository, version }`, and the update from the platform takes versions of that image: it sets them in that
+variable and waits for `image.version` on `/health`. Without them, the image of llmnative-runner and its versions.
+
 **Console**: `https://runner.example.com/console`, signed in with the admin token
 (`docker compose -f /opt/llmnative-runner/compose.yaml exec runner node src/cli.ts admin-token`): state, pairing codes, tenants, keys, accounts of a tenant.
 
