@@ -371,7 +371,7 @@ paths:
     get:
       summary: (tenant, run, 2.8) The runs in the background of the tenant — of the person, with X-Runner-User — the latest first
       parameters: [{ name: status, in: query, schema: { type: string } }, { name: since, in: query, schema: { type: string, format: date-time }, description: '2.9: changed since (updatedAt)' }, { name: limit, in: query, schema: { type: integer, maximum: 500 }, description: "default 100" }, { name: origin, in: query, schema: { type: string }, description: '2.9: workflow (the runs of every workflow) or <owner>/<name> (of one)' }]
-      responses: { '200': { description: '{ runs: [{ runId, tenant, user?, kind, name, command?, status: queued|running|ok|below-threshold|no-credit|needs-approval|cancelled|error, createdAt, startedAt?, endedAt?, updatedAt? (2.9), result?, session?, origin? (2.9: { workflow, trigger, object?, step? }) }] }' } }
+      responses: { '200': { description: '{ runs: [{ runId, tenant, user?, kind, name, command?, status: queued|running|ok|below-threshold|no-credit|needs-approval|cancelled|error, createdAt, startedAt?, endedAt?, updatedAt? (2.9), result?, session?, origin? (2.9: { workflow, trigger, object?, step?, choice? (2.17: { project, agent }) }) }] }' } }
   /v1/runs/{id}:
     get:
       summary: (tenant, run, 2.8) A run in the background; kept RUN_RETENTION_DAYS (30)

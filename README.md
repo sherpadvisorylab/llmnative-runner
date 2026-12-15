@@ -117,6 +117,9 @@ organization switches a workflow on with its agents, tools and configuration (`s
 hand. The app that owns a workflow hears of its runs at its address (`setNotify({ url })`: a POST signed with HMAC,
 tried again) and catches up with `runs({ origin: 'workflow', since })`. Settings: `WEBHOOKS_PER_MINUTE` (60).
 
+**2.17: whose run it is.** A run of a workflow whose object names a choice carries it in its origin
+(`origin.choice: { project, agent }`), read and heard, so the app's log of the runs can say its project and its role.
+
 **2.16: the model of a run resolved when it starts.** Agentico writes, with `PUT /v1/choices`, the model and effort the
 tenant chose for each agent of each project. A workflow object that says whose it is (`choice: { project, agent }`) runs
 on that choice, then on the models it carries, then on the default of the tenant (its first provider with a model);

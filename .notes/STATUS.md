@@ -2,7 +2,8 @@
 
 | Versione | Stato | Note |
 |---|---|---|
-| 2.16.0 | 🔄 da pubblicare | Issue #11: il modello di un agente del workflow risolto alla partenza della run: le scelte per progetto e agente (`GET\|PUT /v1/choices`, scritte da Agentico), poi i modelli dell'oggetto, poi il default del tenant; senza nulla la run non parte (`no-default`). |
+| 2.17.0 | 🔄 da pubblicare | Issue #12: il progetto e l'agente della scelta nell'origine della run (`origin.choice`), in lettura e nella notifica, per l'Attività di Agentico (CR-064). |
+| 2.16.0 | ✅ pubblicata | Issue #11: il modello di un agente del workflow risolto alla partenza della run: le scelte per progetto e agente (`GET\|PUT /v1/choices`, scritte da Agentico), poi i modelli dell'oggetto, poi il default del tenant; senza nulla la run non parte (`no-default`). |
 | 2.15.0 | ✅ pubblicata | Agentico #44: le regole di un workflow per tenant (`runMinutes`, `failuresToError`, `maxPerGroup`) con `GET\|PUT /v1/tenant/workflows/<o>/<n>/rules`, sopra quelle del manifest; `null` le rimette. |
 | 2.14.0 | ✅ pubblicata | Issue #10: i limiti della macchina (`maxRuns`, `agentMemory`, `agentCpus`) impostabili dalla piattaforma con `GET\|PUT /v1/platform/limits`, salvati nel volume, senza riavvio; `null` torna all'ambiente. |
 | 2.13.1 | ✅ pubblicata | I comandi di un agente opencode come step della run; una run fermata perché muta dice cosa stava facendo (problems). |

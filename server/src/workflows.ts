@@ -775,7 +775,8 @@ export class Workflows {
         const hold = manifest.rules.holdWrites;
         // 2.15: how long a run may last, the tenant's over the manifest's.
         const runMinutes = this.rulesFor(step.tenant, step.workflow, manifest).runMinutes;
-        const origin: RunOrigin = { workflow, trigger: step.trigger, object: step.object.key, step: step.step };
+        // 2.17 (#12): the project and the agent of its choice, for the app that keeps the log of the runs.
+        const origin: RunOrigin = { workflow, trigger: step.trigger, object: step.object.key, step: step.step, ...(step.object.choice ? { choice: { ...step.object.choice } } : {}) };
         const session = `w${createHash('sha256').update(`${workflow}|${step.object.key}`).digest('hex').slice(0, 40)}`;
         let record: RunRecord;
         try {

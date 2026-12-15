@@ -12,7 +12,8 @@ import type { HeldWrite, PackageRunner, PreparedContainer, PreparedRun, RunHooks
 export type RunState = 'queued' | 'running' | RunResult['status'];
 
 /** 2.9: where a run of a workflow comes from: the workflow, its trigger, the object it works on, its step. */
-export type RunOrigin = { workflow: string; trigger: string; object?: string; step?: number };
+/** 2.17 (#12): `choice`, the project and the agent whose model choice the run takes, as its object named them. */
+export type RunOrigin = { workflow: string; trigger: string; object?: string; step?: number; choice?: { project: string; agent: string } };
 
 /** A run as `GET /v1/runs/<id>` gives it. */
 export type RunRecord = {

@@ -797,3 +797,29 @@ describe('workflows (2.16)', () => {
         expect(applies(calls)[4]!.input.run.status).toBe('ok');
     });
 });
+
+// 2.17 (runner #12): the project and the agent of the choice in the origin of the run, for the app's log of the runs.
+describe('workflows (2.17)', () => {
+    it('a run whose object names a choice carries it in its origin, read and heard; one without keeps the origin it had', async () => {
+        const heard: any[] = [];
+        const fake = (async (_url: string, init: RequestInit) => { heard.push(JSON.parse(String(init.body))); return new Response('ok'); }) as unknown as typeof fetch;
+        const calls: Array<{ hook: string; input: any }> = [];
+        let object: Record<string, unknown> = { key: 'acme/site#30', state: ['needs:writer'], input: { issue: '#30' }, choice: { project: 'acme/site', agent: 'developer' }, options: { models: [{ provider: 'claude-code', model: 'sonnet' }] } };
+        const { runtime, call, cms, acme, ready, runs } = await start({ hook: (hook, input) => github(calls, () => [object])(hook, input), fetch: fake });
+        await call('PUT', '/v1/platform/notify', { key: cms, body: { url: 'https://cms.example.com/runner' } });
+        await ready();
+        await call('POST', '/v1/run', { key: acme, body: { kind: 'workflow', name: 'cms/issues', input: {} } });
+        const [first] = await until(runs, (list) => list[0]?.status === 'ok');
+        expect(first.origin).toEqual({ workflow: 'cms/issues', trigger: 'manual', object: 'acme/site#30', step: 1, choice: { project: 'acme/site', agent: 'developer' } });
+        expect((await call('GET', `/v1/runs/${first.runId}`, { key: acme })).json.origin.choice).toEqual({ project: 'acme/site', agent: 'developer' });
+        await until(() => heard, (list) => list.some((item) => item.runId === first.runId && item.event === 'finished'));
+        for (const item of heard.filter((entry) => entry.runId === first.runId)) expect(item.origin.choice).toEqual({ project: 'acme/site', agent: 'developer' });
+        await runtime.workflows.idle();
+        // An object that names no choice: the origin of before, without it.
+        object = { key: 'acme/site#31', state: ['needs:writer'], input: { issue: '#31' } };
+        await call('POST', '/v1/run', { key: acme, body: { kind: 'workflow', name: 'cms/issues', input: {} } });
+        const list = await until(runs, (all) => all.some((run) => run.origin?.object === 'acme/site#31' && run.status === 'ok'));
+        expect(list.find((run) => run.origin?.object === 'acme/site#31')!.origin).not.toHaveProperty('choice');
+        await runtime.workflows.idle();
+    });
+});

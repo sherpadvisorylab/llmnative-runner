@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.17.0] - 2026-12-15
+
+### Added
+- The project and the agent of a run of a workflow in its origin (runner #12). When its object names a choice
+  (`choice: { project, agent }`, 2.16), the run carries it as `origin.choice`, in its record (`GET /v1/runs`,
+  `GET /v1/runs/<id>`) and in every notification to the app. The app's log of the runs can say whose project and
+  which role a run was (Agentico CR-064). A run whose object names no choice has the origin of before.
+
 ## [2.16.0] - 2026-12-14
 
 ### Added

@@ -170,7 +170,8 @@ export type RunnerWorkflowLaunch = {
     skipped: Array<{ key: string; reason: 'claimed' | 'no-route' | 'unknown-agent' | 'invalid' | 'limit' | 'group' | 'prepare-failed' }>;
 };
 /** 2.9: where a run of a workflow comes from. */
-export type RunnerRunOrigin = { workflow: string; trigger: string; object?: string; step?: number };
+/** 2.17: `choice`, the project and the agent whose model choice the run takes (a workflow object that names one). */
+export type RunnerRunOrigin = { workflow: string; trigger: string; object?: string; step?: number; choice?: { project: string; agent: string } };
 /** 2.9: what the app hears at its address (a POST, `x-runner-signature: sha256=<HMAC of "<x-runner-timestamp>.<body>">`). */
 export type RunnerNotification = {
     type: 'run'; event: 'started' | 'needs-approval' | 'apply-approval' | 'finished'; tenant: string; runId: string;
