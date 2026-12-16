@@ -2,7 +2,7 @@
 
 | Versione | Stato | Note |
 |---|---|---|
-| 2.18.0 | 🔄 da pubblicare | Issue #13: l'immagine di un runner costruito FROM llmnative-runner (`RUNNER_IMAGE`, `RUNNER_IMAGE_VERSION`) in `/health` e nello stato, e l'aggiornamento da sé alle versioni di quell'immagine (agentico#50). |
+| 2.18.0 | ✅ pubblicata | Issue #13: l'immagine di un runner costruito FROM llmnative-runner (`RUNNER_IMAGE`, `RUNNER_IMAGE_VERSION`) in `/health` e nello stato, e l'aggiornamento da sé alle versioni di quell'immagine (agentico#50). |
 | 2.17.0 | ✅ pubblicata | Issue #12: il progetto e l'agente della scelta nell'origine della run (`origin.choice`), in lettura e nella notifica, per l'Attività di Agentico (CR-064). |
 | 2.16.0 | ✅ pubblicata | Issue #11: il modello di un agente del workflow risolto alla partenza della run: le scelte per progetto e agente (`GET\|PUT /v1/choices`, scritte da Agentico), poi i modelli dell'oggetto, poi il default del tenant; senza nulla la run non parte (`no-default`). |
 | 2.15.0 | ✅ pubblicata | Agentico #44: le regole di un workflow per tenant (`runMinutes`, `failuresToError`, `maxPerGroup`) con `GET\|PUT /v1/tenant/workflows/<o>/<n>/rules`, sopra quelle del manifest; `null` le rimette. |
