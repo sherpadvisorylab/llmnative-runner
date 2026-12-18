@@ -16,6 +16,7 @@ import { dirname, join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { writeJson } from './accounts.ts';
 import { isTimeZone, parseCron } from './cron.ts';
+import { BUILT_IN_OWNER, GITHUB_ISSUES, githubIssuesManifest } from './githubIssues.ts';
 import { isObjectSchema, type Schema } from './schema.ts';
 import { readTar, TarError, type TarFile } from './tar.ts';
 
@@ -95,6 +96,10 @@ export type WorkflowRules = {
     failuresToError: number;
     /** 2.10: how long a run of the workflow may last, minutes; none: no limit. */
     runMinutes?: number;
+    /** Runner #14 (`github-issues`): CRs of a repository with their pull request open at once; none: 1. */
+    maxChanges?: number;
+    /** Runner #14 (`github-issues`): failed turns in a row on an issue before it goes to a person; none: 2. */
+    failuresToBlock?: number;
 };
 
 export type WorkflowManifest = {
@@ -103,6 +108,14 @@ export type WorkflowManifest = {
     version: string;
     label: string;
     description: string;
+    /** Runner #14: a workflow of a type of the runner, whose code is the runner's (githubIssues.ts). */
+    type?: typeof GITHUB_ISSUES;
+    /** Runner #14: only this tenant sees it and switches it on; none: every tenant. */
+    tenant?: string;
+    /** Runner #14 (`github-issues`): the workflow of the repositories it works (`workflowId` of their dispatch.json). */
+    workflowId?: string;
+    /** Runner #14 (`github-issues`): its agents as people see them; its turns run with the built-in agent. */
+    team?: Array<{ id: string; name: string }>;
     /** The runtime of its hooks, which run as tools do: a container each, the network declared, the config of the tenant. */
     runtime: ToolRuntime;
     /** 2.10: `prepare` gives the container of the agent a repository and variables, just before its run. */
@@ -190,8 +203,22 @@ const whole = (value: unknown, min: number, max: number, fallback: number, where
     return given as number;
 };
 
+/** Runner #14: the id of a tenant, as the registry has it. */
+const TENANT = /^[a-z0-9][a-z0-9-]{0,62}$/;
+
 /** 2.9: the manifest of a workflow, checked (its label already). */
 function workflowOf(name: string, given: Record<string, unknown>, problems: string[]): { manifest: Manifest } | { problems: string[] } {
+    if (given.tenant !== undefined && (typeof given.tenant !== 'string' || !TENANT.test(given.tenant))) problems.push('tenant must be the id of a tenant');
+    const tenant = typeof given.tenant === 'string' ? given.tenant : undefined;
+    // Runner #14: a workflow of a type of the runner carries no code; the runner fills it in.
+    if (given.type !== undefined) {
+        if (given.type !== GITHUB_ISSUES) {
+            problems.push(`type must be ${GITHUB_ISSUES}`);
+            return { problems };
+        }
+        const manifest = githubIssuesManifest({ name, version: String(given.version), label: String(given.label), description: String(given.description), ...(tenant ? { tenant } : {}) }, given, problems);
+        return manifest && !problems.length ? { manifest } : { problems };
+    }
     if (!(TOOL_RUNTIMES as readonly unknown[]).includes(given.runtime)) problems.push(`runtime must be one of ${TOOL_RUNTIMES.join(', ')}`);
     const hooks = object(given.hooks) ? given.hooks : {};
     if (!object(given.hooks)) problems.push('hooks must be an object');
@@ -265,6 +292,7 @@ function workflowOf(name: string, given: Record<string, unknown>, problems: stri
     return {
         manifest: {
             kind: 'workflow', name, version: String(given.version), label: String(given.label), description: String(given.description),
+            ...(tenant ? { tenant } : {}),
             runtime: given.runtime as ToolRuntime,
             hooks: { select: commandOf(hooks.select), ...(hooks.verify ? { verify: commandOf(hooks.verify) } : {}), ...(hooks.apply ? { apply: commandOf(hooks.apply) } : {}), ...(hooks.prepare ? { prepare: commandOf(hooks.prepare) } : {}) },
             network: ((given.network as string[] | undefined) ?? []).map(String), config, timeoutSeconds: timeout,
@@ -382,10 +410,13 @@ export class PackageStore {
     private readonly root: string;
     private readonly now: () => number;
     private records: StoredPackage[];
+    /** Runner #14: the packages built in the runner (its agent of the workflows `github-issues`): in no catalog. */
+    private readonly builtIns: Array<{ record: StoredPackage; files: TarFile[] }>;
 
-    constructor(dataDir: string, now: () => number = () => Date.now()) {
+    constructor(dataDir: string, now: () => number = () => Date.now(), builtIns: Array<{ record: StoredPackage; files: TarFile[] }> = []) {
         this.root = join(dataDir, 'packages');
         this.now = now;
+        this.builtIns = builtIns;
         mkdirSync(this.root, { recursive: true, mode: 0o700 });
         // What a stop in the middle of a registration left: never visible, thrown away.
         for (const leftover of ['.tmp', '.old']) rmSync(join(this.root, leftover), { recursive: true, force: true });
@@ -407,12 +438,23 @@ export class PackageStore {
     }
 
     record(kind: PackageKind, fullName: string): StoredPackage | undefined {
-        return this.records.find((item) => item.kind === kind && item.name === fullName);
+        return this.records.find((item) => item.kind === kind && item.name === fullName) ?? this.builtIn(kind, fullName)?.record;
+    }
+
+    private builtIn(kind: PackageKind, fullName: string) {
+        return this.builtIns.find((item) => item.record.kind === kind && item.record.name === fullName);
+    }
+
+    /** Runner #14: whether a package is built in the runner (the same for every tenant, switched on for all). */
+    isBuiltIn(kind: PackageKind, fullName: string): boolean {
+        return !!this.builtIn(kind, fullName);
     }
 
     /** Registers or replaces a package of `owner`: created, replaced, or the same as before (nothing written). */
     register(owner: string, kind: PackageKind, name: string, archive: Buffer, declared?: string): { result: 'created' | 'replaced' | 'unchanged'; record: StoredPackage } {
         if (!PACKAGE_NAME.test(name)) throw new PackageError('invalid name', 400);
+        // Runner #14: what is built in the runner is the runner's.
+        if (owner === BUILT_IN_OWNER) throw new PackageError('invalid owner', 400);
         const fullName = `${owner}/${name}`;
         if (!FULL_NAME.test(fullName)) throw new PackageError('invalid owner', 400);
         if (archive.length > PACKAGE_MAX_BYTES) throw new PackageError('too large', 413);
@@ -497,11 +539,15 @@ export class PackageStore {
     }
 
     view(kind: PackageKind, fullName: string): PackageView | undefined {
+        const built = this.builtIn(kind, fullName);
+        if (built) return { ...built.record, status: 'ready' };
         return this.list().find((item) => item.kind === kind && item.name === fullName);
     }
 
     /** A package as a run takes it, read now: replacing it later does not change this run. */
     snapshot(kind: PackageKind, fullName: string): PackageSnapshot | undefined {
+        const built = this.builtIn(kind, fullName);
+        if (built) return { record: built.record, manifest: built.record.manifest, files: built.files };
         const record = this.record(kind, fullName);
         if (!record) return undefined;
         try {

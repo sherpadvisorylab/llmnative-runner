@@ -18,16 +18,25 @@
 //   …/failures.json                                     2.10: the failed runs in a row of each object (rules.failuresToError)
 //   …/rules.json                                        2.15: the rules of the tenant (instead of the manifest's): runMinutes,
 //                                                       failuresToError, maxPerGroup
+//   …/contract.json                                     #14: the repositories of a workflow `github-issues` of another contract
+//   DATA_DIR/workflows/connections.json                 #14: the address of the webhook of the GitHub App of each tenant
+//   DATA_DIR/tenants/<t>/data/github-issues.json        #14: the events of that address no workflow switched on took
 //
 // 2.10 (runner #7, phase R4): `prepare` gives the container of the agent a repository and variables (never kept: not in
 // a step, an event, a log); `group` and `rules.maxPerGroup` keep the runs of a group few; `rules.failuresToError`
 // lets an object fail a few times before `apply` gets `onError`; `rules.runMinutes` stops a run too long.
+//
+// Runner #14: the workflows of the type `github-issues` (githubIssues.ts) share one address of webhook per tenant, the
+// one of its connection `github`: `verify` says the workflow of the repository of the event, and the event goes to the
+// package of the tenant switched on for it. A package may be of one tenant (`tenant`): only that one sees it.
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isAgent, isProject, ModelChoices, tenantDefaultModel, type ChoiceKey } from './choices.ts';
 import { cronMatches, isTimeZone, parseCron, partsIn } from './cron.ts';
 import { FULL_NAME, PackageStore, type ActivePackages, type PackageSnapshot, type TenantPackages, type WorkflowManifest, type WorkflowRules, type WorkflowTrigger } from './packages.ts';
+import { GITHUB_ISSUES_CONTRACTS, GITHUB_ISSUES_WEBHOOK, isGitHubIssues } from './githubIssues.ts';
+import type { ConnectionName, ConnectionView, TenantConnections } from './connections.ts';
 import { runModelsOf, type PackageRunner, type PreparedContainer, type RunModel, type RunResult, type RunScope } from './run.ts';
 import { offerOf } from './completions.ts';
 import { RunService, type RunOrigin, type RunRecord } from './runs.ts';
@@ -134,7 +143,18 @@ export type WorkflowView = {
     pendingApplies: Array<{ runId: string; key: string; agent: string }>;
     /** 2.15: the rules a tenant may change, as they hold for it. */
     rules: WorkflowRulesView;
+    /**
+     * Runner #14: a workflow `github-issues`: the workflow of its repositories, its agents, and the repositories of it
+     * written for a contract the runner does not know (never worked until updated).
+     */
+    githubIssues?: { workflowId: string; team: Array<{ id: string; name: string }>; contract: string[]; contracts: readonly number[] };
 };
+
+/** Runner #14: the events of the address of the GitHub App of a tenant that no workflow switched on took. */
+export type GitHubIssuesEvents = { unrouted: number; contract: number; last?: { repository: string; reason: 'unrouted' | 'contract'; at: string } };
+
+/** Runner #14: a connection of a tenant as it sees it; `github` with its address of webhook and what came there unworked. */
+export type TenantConnectionView = ConnectionView & { webhook?: { path: string; url?: string } | null; events?: GitHubIssuesEvents };
 
 /** 2.15: the rules of a workflow a tenant may change, for it (instead of the manifest's). */
 export const TENANT_RULES = ['runMinutes', 'failuresToError', 'maxPerGroup'] as const;
@@ -170,6 +190,8 @@ export type WorkflowsDeps = {
     dataDir: string;
     store: PackageStore;
     tenants: TenantPackages;
+    /** Runner #14: the connections of the tenants (their GitHub App, their memory). */
+    connections: TenantConnections;
     runner: PackageRunner;
     runs: RunService;
     /** What a run of a workflow of a tenant works with (no person: the tenant's accounts); none for a tenant gone. */
@@ -254,6 +276,31 @@ export class Workflows {
     private dir(tenant: string, workflow: string) {
         const [owner, name] = workflow.split('/');
         return join(this.deps.dataDir, 'tenants', tenant, 'data', owner!, name!);
+    }
+
+    private connectionHooksFile() {
+        return join(this.deps.dataDir, 'workflows', 'connections.json');
+    }
+
+    /** Runner #14: the address of the webhook of the GitHub App of each tenant. */
+    private connectionHooks(): Array<{ id: string; tenant: string; connection: 'github' }> {
+        return readJson(this.connectionHooksFile(), { hooks: [] as Array<{ id: string; tenant: string; connection: 'github' }> }).hooks;
+    }
+
+    private eventsFile(tenant: string) {
+        return join(this.deps.dataDir, 'tenants', tenant, 'data', 'github-issues.json');
+    }
+
+    private countEvent(tenant: string, repository: string, reason: 'unrouted' | 'contract') {
+        const events = readJson<GitHubIssuesEvents>(this.eventsFile(tenant), { unrouted: 0, contract: 0 });
+        events[reason] += 1;
+        events.last = { repository, reason, at: new Date(this.now()).toISOString() };
+        writeJsonFile(this.eventsFile(tenant), events);
+    }
+
+    /** Runner #14: whether a tenant sees a workflow: one of a tenant only for that one. */
+    private sees(tenant: string, snapshot: Snapshot): boolean {
+        return !snapshot.manifest.tenant || snapshot.manifest.tenant === tenant;
     }
 
     private webhooks(): Array<{ id: string; tenant: string; workflow: string; trigger: string }> {
@@ -351,9 +398,19 @@ export class Workflows {
                 problems.push(`${workflow}: no workflow`);
                 continue;
             }
+            if (!this.sees(tenant, snapshot)) {
+                problems.push(`${workflow}: of another tenant`);
+                continue;
+            }
             if (view.status === 'broken') problems.push(`${workflow}: ${view.problem ?? 'broken'}`);
             const owner = snapshot.record.owner;
+            // Runner #14: a workflow `github-issues` works with the GitHub App of the tenant.
+            if (isGitHubIssues(snapshot.manifest)) {
+                const github = this.deps.connections.view(tenant, 'github');
+                if (!github.complete) problems.push(`${workflow}: connection github missing: ${github.missing.join(', ')}`);
+            }
             for (const agent of snapshot.manifest.agents.map((item) => PackageStore.toolName(owner, item))) {
+                if (this.deps.store.isBuiltIn('agent', agent)) continue;
                 if (!active.agents.includes(agent)) problems.push(`${workflow}: agent ${agent} not active`);
                 const manifest = this.deps.store.record('agent', agent)?.manifest;
                 if (manifest?.kind === 'agent') for (const tool of manifest.tools.map((item) => PackageStore.toolName(this.deps.store.record('agent', agent)!.owner, item))) {
@@ -372,8 +429,14 @@ export class Workflows {
     activated(tenant: string) {
         const hooks = this.webhooks();
         let added = false;
+        let github = false;
         for (const workflow of this.deps.tenants.active(tenant).workflows) {
             const snapshot = this.snapshot(workflow);
+            // Runner #14: a workflow `github-issues` has the address of the GitHub App of its tenant.
+            if (snapshot && isGitHubIssues(snapshot.manifest)) {
+                github = true;
+                continue;
+            }
             for (const trigger of snapshot?.manifest.triggers ?? []) {
                 if (trigger.type !== 'webhook' || hooks.some((hook) => hook.tenant === tenant && hook.workflow === workflow && hook.trigger === trigger.id)) continue;
                 hooks.push({ id: `wh_${randomBytes(24).toString('base64url')}`, tenant, workflow, trigger: trigger.id });
@@ -381,6 +444,32 @@ export class Workflows {
             }
         }
         if (added) writeJsonFile(this.hooksFile(), { hooks });
+        const connections = this.connectionHooks();
+        if (github && !connections.some((hook) => hook.tenant === tenant)) {
+            connections.push({ id: `wh_${randomBytes(24).toString('base64url')}`, tenant, connection: 'github' });
+            writeJsonFile(this.connectionHooksFile(), { hooks: connections });
+        }
+    }
+
+    /** Runner #14: a new address for the webhook of the GitHub App of a tenant (the old one answers 404 from now). */
+    rotateConnection(tenant: string): TenantConnectionView {
+        const hooks = this.connectionHooks().filter((hook) => hook.tenant !== tenant);
+        hooks.push({ id: `wh_${randomBytes(24).toString('base64url')}`, tenant, connection: 'github' });
+        writeJsonFile(this.connectionHooksFile(), { hooks });
+        this.deps.log('webhook rotated', { tenant, connection: 'github' });
+        return this.connection(tenant, 'github');
+    }
+
+    private connectionAddress(tenant: string): { path: string; url?: string } | null {
+        const hook = this.connectionHooks().find((item) => item.tenant === tenant);
+        return hook ? { path: `/hooks/${hook.id}`, ...(this.deps.publicUrl ? { url: `${this.deps.publicUrl}/hooks/${hook.id}` } : {}) } : null;
+    }
+
+    /** Runner #14: a connection of a tenant: names only; `github` with its address and the events no workflow took. */
+    connection(tenant: string, name: ConnectionName): TenantConnectionView {
+        const view = this.deps.connections.view(tenant, name);
+        if (name !== 'github') return view;
+        return { ...view, webhook: this.connectionAddress(tenant), events: readJson<GitHubIssuesEvents>(this.eventsFile(tenant), { unrouted: 0, contract: 0 }) };
     }
 
     /** A new address for a webhook (the old one answers 404 from now). */
@@ -399,12 +488,15 @@ export class Workflows {
         const hooks = this.webhooks();
         const left = hooks.filter((hook) => hook.tenant !== tenant);
         if (left.length !== hooks.length) writeJsonFile(this.hooksFile(), { hooks: left });
+        const connections = this.connectionHooks();
+        const kept = connections.filter((hook) => hook.tenant !== tenant);
+        if (kept.length !== connections.length) writeJsonFile(this.connectionHooksFile(), { hooks: kept });
     }
 
     private activeSnapshot(tenant: string, workflow: string): Snapshot {
         if (!FULL_NAME.test(workflow)) throw new WorkflowError('no-package', 404);
         const snapshot = this.snapshot(workflow);
-        if (!snapshot) throw new WorkflowError('no-package', 404);
+        if (!snapshot || !this.sees(tenant, snapshot)) throw new WorkflowError('no-package', 404);
         if (!this.deps.tenants.isActive(tenant, 'workflow', workflow)) throw new WorkflowError('not-active', 409);
         return snapshot;
     }
@@ -419,6 +511,10 @@ export class Workflows {
         const hooks = this.webhooks();
         const set = this.schedulesOf(tenant, workflow);
         return snapshot.manifest.triggers.map((trigger) => {
+            if (trigger.type === 'webhook' && isGitHubIssues(snapshot.manifest)) {
+                const address = this.connectionAddress(tenant);
+                return { id: trigger.id, type: trigger.type, enabled: !!address, ...(address ?? {}) };
+            }
             if (trigger.type === 'webhook') {
                 const hook = hooks.find((item) => item.tenant === tenant && item.workflow === workflow && item.trigger === trigger.id);
                 return { id: trigger.id, type: trigger.type, enabled: !!hook, ...(hook ? { path: `/hooks/${hook.id}`, ...(this.deps.publicUrl ? { url: `${this.deps.publicUrl}/hooks/${hook.id}` } : {}) } : {}) };
@@ -438,19 +534,29 @@ export class Workflows {
     view(tenant: string, workflow: string): WorkflowView {
         if (!FULL_NAME.test(workflow)) throw new WorkflowError('no-package', 404);
         const snapshot = this.snapshot(workflow);
-        if (!snapshot) throw new WorkflowError('no-package', 404);
+        if (!snapshot || !this.sees(tenant, snapshot)) throw new WorkflowError('no-package', 404);
         const active = this.deps.tenants.isActive(tenant, 'workflow', workflow);
+        const { manifest } = snapshot;
         return {
             name: workflow, version: snapshot.record.version, label: snapshot.manifest.label, active,
             triggers: active ? this.triggerViews(tenant, workflow, snapshot) : snapshot.manifest.triggers.map((trigger) => ({ id: trigger.id, type: trigger.type, enabled: false })),
             config: this.deps.tenants.configView(tenant, workflow, snapshot.manifest.config),
             pendingApplies: this.steps(tenant, workflow).filter((step) => step.status === 'awaiting-apply').map((step) => ({ runId: step.runId, key: step.object.key, agent: step.agent })),
             rules: this.rulesView(tenant, workflow, snapshot.manifest),
+            ...(isGitHubIssues(manifest) ? {
+                githubIssues: {
+                    workflowId: manifest.workflowId ?? '', team: manifest.team ?? [],
+                    contract: readJson<{ repositories?: string[] }>(join(this.dir(tenant, workflow), 'contract.json'), {}).repositories ?? [],
+                    contracts: GITHUB_ISSUES_CONTRACTS,
+                },
+            } : {}),
         };
     }
 
     list(tenant: string): WorkflowView[] {
-        return this.deps.store.list().filter((item) => item.kind === 'workflow').map((item) => this.view(tenant, item.name));
+        return this.deps.store.list()
+            .filter((item) => item.kind === 'workflow' && (!(item.manifest as WorkflowManifest).tenant || (item.manifest as WorkflowManifest).tenant === tenant))
+            .map((item) => this.view(tenant, item.name));
     }
 
     /** The times of a workflow for the tenant: a new expression, `false` (off), `null` (the manifest's again); its zone. */
@@ -553,6 +659,10 @@ export class Workflows {
      */
     webhook(id: string, request: { method: string; headers: Record<string, string>; query: Record<string, string>; body: string }): 202 | 404 | 429 {
         const hook = WEBHOOK_ID.test(id) ? this.webhooks().find((item) => item.id === id) : undefined;
+        if (!hook && WEBHOOK_ID.test(id)) {
+            const github = this.connectionHooks().find((item) => item.id === id);
+            if (github) return this.githubWebhook(github.tenant, request);
+        }
         if (!hook || !this.deps.tenantIds().includes(hook.tenant) || !this.deps.tenants.isActive(hook.tenant, 'workflow', hook.workflow)) return 404;
         const snapshot = this.snapshot(hook.workflow);
         if (!snapshot?.manifest.triggers.some((trigger) => trigger.id === hook.trigger && trigger.type === 'webhook')) return 404;
@@ -574,6 +684,61 @@ export class Workflows {
             }
             await this.launch(hook.tenant, hook.workflow, hook.trigger, verified.output.event ?? {});
         })().catch((error: Error) => this.deps.log('webhook failed', { tenant: hook.tenant, workflow: hook.workflow, error: error.message })));
+        return 202;
+    }
+
+    private overLimit(tenant: string): boolean {
+        const minute = Math.floor(this.now() / 60_000);
+        const used = this.rate.get(tenant);
+        const count = used && used.minute === minute ? used.count + 1 : 1;
+        if (count > this.deps.webhooksPerMinute) return true;
+        this.rate.set(tenant, { minute, count });
+        return false;
+    }
+
+    /**
+     * Runner #14: a request on the address of the GitHub App of a tenant. `verify` (of any of its workflows
+     * `github-issues`: one code) checks it and says the workflow of the repository; the event goes to the package
+     * switched on for that workflow. One of a repository without such a package, or of a contract the runner does
+     * not know, is counted and dropped.
+     */
+    private githubWebhook(tenant: string, request: { method: string; headers: Record<string, string>; query: Record<string, string>; body: string }): 202 | 404 | 429 {
+        if (!this.deps.tenantIds().includes(tenant)) return 404;
+        const packages = this.deps.tenants.active(tenant).workflows
+            .map((workflow) => this.snapshot(workflow))
+            .filter((snapshot): snapshot is Snapshot => !!snapshot && isGitHubIssues(snapshot.manifest) && this.sees(tenant, snapshot));
+        if (!packages.length) return 404;
+        if (this.overLimit(tenant)) return 429;
+        this.track((async () => {
+            const verified = await this.deps.runner.hook(tenant, packages[0]!, 'verify', { hook: 'verify', trigger: GITHUB_ISSUES_WEBHOOK, request });
+            if (!verified.ok) {
+                this.deps.log('webhook not verified', { tenant, connection: 'github', error: verified.error });
+                return;
+            }
+            if (verified.output.accept !== true) {
+                this.deps.log('webhook refused', { tenant, connection: 'github' });
+                return;
+            }
+            const route = object(verified.output.route) ? verified.output.route : {};
+            const repository = typeof route.repository === 'string' ? route.repository : '';
+            // An event of no repository (none of those the workflow listens to has one): nothing to do.
+            if (!repository || route.none === true) return;
+            if (route.error === true) {
+                this.deps.log('webhook route unknown', { tenant, repository });
+                return;
+            }
+            const contract = typeof route.contract === 'number' ? route.contract : 1;
+            if (!GITHUB_ISSUES_CONTRACTS.includes(contract)) {
+                this.countEvent(tenant, repository, 'contract');
+                return;
+            }
+            const target = packages.find((snapshot) => snapshot.manifest.workflowId === route.workflowId);
+            if (!target) {
+                this.countEvent(tenant, repository, 'unrouted');
+                return;
+            }
+            await this.launch(tenant, target.record.name, GITHUB_ISSUES_WEBHOOK, verified.output.event ?? {});
+        })().catch((error: Error) => this.deps.log('webhook failed', { tenant, connection: 'github', error: error.message })));
         return 202;
     }
 
@@ -619,14 +784,25 @@ export class Workflows {
         const { manifest } = snapshot;
         const scope = this.deps.scopeOf(tenant, workflow);
         if (!scope) throw new WorkflowError('no-tenant', 404);
+        // Runner #14: a workflow `github-issues` is told the objects it has a run on, which its rules leave alone.
+        const claimed = isGitHubIssues(manifest) ? Object.entries(this.claims(tenant, workflow)).filter(([, claim]) => this.holds(tenant, workflow, claim)).map(([key]) => key) : undefined;
         const selected = await this.deps.runner.hook(tenant, snapshot, 'select', {
-            hook: 'select', trigger, event, state: this.state(tenant, workflow), ...(chain ? { step: chain.step } : {}),
+            hook: 'select', trigger, event, state: this.state(tenant, workflow), ...(chain ? { step: chain.step } : {}), ...(claimed ? { claimed } : {}),
         });
         if (!selected.ok) {
             this.deps.log('workflow select failed', { tenant, workflow, trigger, error: selected.error });
             throw new WorkflowError('select-failed', 502, [selected.error]);
         }
         this.keepState(tenant, workflow, selected.output);
+        // Runner #14: the repositories it found of a contract the runner does not know, after a look at all of them.
+        if (isGitHubIssues(manifest) && object(selected.output.repositories) && Array.isArray(selected.output.repositories.contract)) {
+            const contract = selected.output.repositories.contract.filter((item): item is string => typeof item === 'string').slice(0, 500);
+            const file = join(this.dir(tenant, workflow), 'contract.json');
+            const before = readJson<{ repositories?: string[] }>(file, {}).repositories ?? [];
+            // One event looks at one repository: what the schedule looks at is all of them.
+            const next = trigger === GITHUB_ISSUES_WEBHOOK || (object(event) && typeof event.repository === 'string') ? [...new Set([...before, ...contract])].sort() : contract;
+            if (JSON.stringify(next) !== JSON.stringify(before)) writeJsonFile(file, { repositories: next });
+        }
         const done: WorkflowLaunch = { launched: [], skipped: [] };
         const given = Array.isArray(selected.output.objects) ? selected.output.objects : [];
         const objects: WorkflowObject[] = [];
