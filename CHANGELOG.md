@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
-## [Unreleased]
+## [2.19.0] - 2026-12-18
 
 ### Added
 - The workflow on GitHub issues, a type of workflow of the runner (runner #14, docs/github-issues.md). The engine that
