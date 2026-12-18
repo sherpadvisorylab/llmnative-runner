@@ -1,3 +1,5 @@
+import { TenantConnections } from './connections.ts';
+import { builtInPackages, githubIssuesConfig, isPackageOfBefore } from './githubIssues.ts';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -71,6 +73,8 @@ export class Runtime {
     /** 2.7: the packages of the apps, what each tenant switched on, and their runs. */
     readonly packages: PackageStore;
     readonly tenantPackages: TenantPackages;
+    /** Runner #14: the connections of the tenants: their GitHub App, their memory. */
+    readonly connections: TenantConnections;
     readonly runs: PackageRunner;
     /** 2.8: the runs in the background, their queue and their events. */
     readonly background: RunService;
@@ -93,8 +97,9 @@ export class Runtime {
         this.accounts = new AccountsRegistry(dir, deps.claude ?? ((file) => ClaudeAccounts.docker(file, deps.config.agentImage)));
         this.defaults = new DefaultsRegistry(dir);
         this.choices = new ModelChoices(dir);
-        this.packages = new PackageStore(dir, deps.now);
+        this.packages = new PackageStore(dir, deps.now, builtInPackages(deps.config.version));
         this.tenantPackages = new TenantPackages(dir);
+        this.connections = new TenantConnections(dir);
         this.limits = deps.limits ?? Runtime.limitsOf(deps.config);
         this.runs = new PackageRunner({
             store: this.packages,
@@ -103,6 +108,8 @@ export class Runtime {
             images: deps.config.toolImages,
             maxToolsPerTenant: deps.config.maxToolsPerTenant,
             maxRuns: () => this.limits.current().maxRuns,
+            // Runner #14: the hooks of a workflow `github-issues` get the connections of the tenant and the workflow of the package.
+            typeConfig: (tenant, manifest) => githubIssuesConfig(manifest, this.connections.values(tenant, 'github'), this.connections.values(tenant, 'memory'), this.packageOfBefore(tenant)),
             log: deps.log,
             ...(deps.now ? { now: deps.now } : {}),
         });
@@ -119,6 +126,7 @@ export class Runtime {
             dataDir: dir,
             store: this.packages,
             tenants: this.tenantPackages,
+            connections: this.connections,
             runner: this.runs,
             runs: this.background,
             scopeOf: (tenant, workflow) => this.runScope(tenant, { key: `workflow:${workflow}`, label: { app: workflow.split('/')[0]! } }),
@@ -131,7 +139,20 @@ export class Runtime {
             ...(deps.workflowMinuteMs ? { minuteMs: deps.workflowMinuteMs } : {}),
             ...(deps.now ? { now: deps.now } : {}),
         });
+        // Runner #14: the GitHub App and the memory a tenant gave the package `playbook` become its connections, once.
+        for (const done of this.connections.fromPackageOfBefore(this.registry.tenants().map((tenant) => tenant.id), (tenant) => this.packageOfBefore(tenant))) {
+            deps.log('connections from the package playbook', done);
+        }
         this.workflows.start({ clock: deps.workflowClock !== false });
+    }
+
+    /** Runner #14: what a tenant gave the package `playbook` of before (its GitHub App, its memory, its rules); none: nothing. */
+    packageOfBefore(tenant: string): Record<string, string> | undefined {
+        for (const record of this.packages.list().filter(isPackageOfBefore)) {
+            const values = this.tenantPackages.config(tenant, record.name);
+            if (values.appId) return values;
+        }
+        return undefined;
     }
 
     /** 2.9: what a run of a package works with, for a tenant (its accounts, no person) and who asked it. */

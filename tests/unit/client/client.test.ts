@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { RunnerClient, RunnerError, forwardToRunner, noCreditUntil } from '../../../src/client';
+import { GITHUB_ISSUES, GITHUB_ISSUES_CONTRACTS, RunnerClient, RunnerError, forwardToRunner, noCreditUntil } from '../../../src/client';
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
@@ -91,6 +91,20 @@ describe('forwardToRunner', () => {
         const sync = new RunnerClient({ url: 'https://runner.test', fetch: async () => json(200, { runId: 'run_x', status: 'ok' }) });
         const outcome = await sync.run({ kind: 'agent', name: 'cms/writer', input: {}, options: { writes: 'auto' } });
         expect(outcome.status).toBe('ok');
+    });
+
+    it('#14: the connections of the tenant, the new address of its GitHub App', async () => {
+        const fetch = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => json(200, { name: 'github', fields: [], missing: [], complete: true, webhook: null }));
+        const client = new RunnerClient({ url: 'https://runner.test', key: 'rk_x', tenant: 'acme', fetch });
+        await client.connection('github');
+        await client.setConnection('memory', { url: 'https://memory.example.com', key: null });
+        await client.rotateConnectionWebhook();
+        expect(fetch.mock.calls.map((call) => `${(call as unknown as [string, { method?: string }])[1].method ?? 'GET'} ${(call as unknown as [string])[0].replace('https://runner.test', '')}`)).toEqual([
+            'GET /v1/tenant/connections/github', 'PUT /v1/tenant/connections/memory', 'POST /v1/tenant/connections/github/webhook/rotate',
+        ]);
+        expect(JSON.parse(String(fetch.mock.calls[1]![1]!.body))).toEqual({ url: 'https://memory.example.com', key: null });
+        expect(GITHUB_ISSUES_CONTRACTS).toEqual([1]);
+        expect(GITHUB_ISSUES).toBe('github-issues');
     });
 
     it('forwards the routes of a person with the key and the person of the host, whatever the browser sent', async () => {

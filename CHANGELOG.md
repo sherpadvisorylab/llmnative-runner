@@ -4,6 +4,30 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [Unreleased]
+
+### Added
+- The workflow on GitHub issues, a type of workflow of the runner (runner #14, docs/github-issues.md). The engine that
+  works the issues of a GitHub App with a team of agents comes from the workflow package `playbook` of Playbook into
+  the runner: its hooks (`server/src/types/githubIssues/`, run as the hooks of any workflow, in a container with the
+  network of GitHub) and its built-in agent `runner/github-issues-agent`. A package `type: "github-issues"` carries no
+  code: its `workflowId`, its agents, its times, its rules (with `maxChanges` and `failuresToBlock`).
+- `tenant` in the manifest of a workflow: only that tenant sees it and switches it on.
+- The connections of a tenant: `GET|PUT /v1/tenant/connections/github|memory` (its GitHub App, its memory), never
+  read back. The workflows `github-issues` of a tenant share them and one address of webhook
+  (`POST /v1/tenant/connections/github/webhook/rotate`), which sends each event to the workflow of its repository;
+  the events of a workflow off or of a contract the runner does not know are counted (`events`).
+- The contract with the repositories, versioned (`contract` of `dispatch.json`, 1 when none; `GITHUB_ISSUES_CONTRACTS`
+  of the client): a repository of another version is never worked, and said.
+- When a runner starts, the GitHub App and the memory a tenant gave the package `playbook` become its connections.
+- Client: `connection`, `setConnection`, `rotateConnectionWebhook`, `GITHUB_ISSUES`, `GITHUB_ISSUES_CONTRACTS`,
+  `RunnerWorkflowView.githubIssues`.
+
+### Changed
+- `select` of a workflow `github-issues` is told the issues the runner has a turn on: the rules leave them alone (a
+  pull request in conflict no longer moves an issue while its agent works on it).
+- The hooks of the type end as soon as they answer (the dispatcher kept a timer of a minute).
+
 ## [2.18.0] - 2026-12-16
 
 ### Added

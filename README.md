@@ -123,6 +123,14 @@ organization switches a workflow on with its agents, tools and configuration (`s
 hand. The app that owns a workflow hears of its runs at its address (`setNotify({ url })`: a POST signed with HMAC,
 tried again) and catches up with `runs({ origin: 'workflow', since })`. Settings: `WEBHOOKS_PER_MINUTE` (60).
 
+**2.19: the workflow on GitHub issues.** A type of workflow of the runner, `github-issues` (docs/github-issues.md):
+the engine that works the issues of a GitHub App with a team of agents (labels `needs:` and `status:`, hand-overs,
+priority, one CR with its pull request open per repository, the CI gate, conflicts, the answers of a person). A package
+of the type carries no code: its workflow (`workflowId`), its agents, its times and rules; the runner fills in its
+hooks and its built-in agent `runner/github-issues-agent`. A package may be of one tenant (`tenant`). The workflows of
+a tenant share its **connections** (`GET|PUT /v1/tenant/connections/github|memory`: its GitHub App, its memory; never
+read back) and one address of webhook, which sends each event to the workflow of its repository.
+
 **2.17: whose run it is.** A run of a workflow whose object names a choice carries it in its origin
 (`origin.choice: { project, agent }`), read and heard, so the app's log of the runs can say its project and its role.
 

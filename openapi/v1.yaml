@@ -145,7 +145,7 @@ paths:
       responses: { '201': { description: '{ code, expiresAt }' } }
   /v1/platform/status:
     get:
-      summary: (platform) Version (2.18, `image` { repository, version } of a runner built FROM llmnative-runner: its updates take versions of it), load (2.13: load.runs, the agents of the runs at work, and load.maxRuns when MAX_RUNS is set), machine, limits (2.14), tenants
+      summary: '(platform) Version (2.18, `image` { repository, version } of a runner built FROM llmnative-runner: its updates take versions of it), load (2.13: load.runs, the agents of the runs at work, and load.maxRuns when MAX_RUNS is set), machine, limits (2.14), tenants'
       responses: { '200': { description: OK } }
   /v1/platform/limits:
     get:
@@ -334,6 +334,19 @@ paths:
       parameters: [{ name: owner, in: path, required: true, schema: { type: string } }, { name: name, in: path, required: true, schema: { type: string } }, { name: runId, in: path, required: true, schema: { type: string } }, { name: decision, in: path, required: true, schema: { enum: [approve, reject] } }]
       requestBody: { content: { application/json: { schema: { type: object, properties: { reason: { type: string } } } } } }
       responses: { '200': { description: WorkflowView }, '409': { description: nothing-to-apply } }
+  /v1/tenant/connections/{name}:
+    parameters: [{ name: name, in: path, required: true, schema: { enum: [github, memory] } }]
+    get:
+      summary: '(tenant, packages:tenant, 2.19) A connection of the tenant: the fields given and missing, never a value; github with its webhook { path, url } | null and events { unrouted, contract, last? }'
+      responses: { '200': { description: '{ name, fields: [{ name, label, secret, required, given }], missing, complete, webhook?, events? }' }, '404': { description: not found } }
+    put:
+      summary: (tenant, packages:tenant, 2.19) Sets its values (a string), null takes one away, the others stay; github {appId, privateKey, installationId?, webhookSecret}, memory {url, key}
+      requestBody: { content: { application/json: { schema: { type: object, additionalProperties: { type: [string, 'null'] } } } } }
+      responses: { '200': { description: the connection }, '400': { description: 'invalid, unknown field: …' } }
+  /v1/tenant/connections/github/webhook/rotate:
+    post:
+      summary: (tenant, packages:tenant, 2.19) A new address for the webhook of the GitHub App of the tenant; the old one answers 404 from now
+      responses: { '200': { description: the connection github } }
   /v1/platform/notify:
     get:
       summary: (platform of an app, 2.9) Where the app hears of the runs of its workflows
@@ -344,7 +357,7 @@ paths:
       responses: { '200': { description: '{ url, secret? }' }, '400': { description: 'invalid (problems)' }, '403': { description: no-app } }
   /hooks/{id}:
     post:
-      summary: (public, 2.9) The webhook of a workflow of a tenant, at an address nobody guesses (wh_…); the hook verify of the workflow checks its signature with the secret in the configuration of the tenant
+      summary: '(public, 2.9) The webhook of a workflow of a tenant, at an address nobody guesses (wh_…); the hook verify of the workflow checks its signature with the secret in the configuration of the tenant. 2.19 — or the one address of the GitHub App of a tenant (its connection github), for all its workflows github-issues: verify says the workflow of the repository and the event goes to it (404 with none switched on)'
       security: []
       parameters: [{ name: id, in: path, required: true, schema: { type: string, pattern: '^wh_[A-Za-z0-9_-]{20,64}$' } }]
       requestBody: { content: { '*/*': { schema: { type: string, description: '1 MB at most; verify gets { method, headers, query, body }' } } } }

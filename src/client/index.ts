@@ -152,6 +152,27 @@ export type RunnerWorkflowView = {
     pendingApplies: Array<{ runId: string; key: string; agent: string }>;
     /** 2.15: the rules the tenant may change, as they hold for it. */
     rules?: RunnerWorkflowRules;
+    /**
+     * #14: a workflow `github-issues`: the workflow of its repositories, its agents, the repositories of it written for a
+     * contract the runner does not know (never worked until updated), the contracts it knows.
+     */
+    githubIssues?: { workflowId: string; team: Array<{ id: string; name: string }>; contract: string[]; contracts: number[] };
+};
+
+/** #14: the type of workflow of the runner that works the issues of GitHub (docs/github-issues.md). */
+export const GITHUB_ISSUES = 'github-issues';
+/** #14: the versions of the contract with the repositories (`contract` of `.playbook/dispatch.json`; none: 1) the runner knows. */
+export const GITHUB_ISSUES_CONTRACTS: readonly number[] = [1];
+/** #14: the connections of a tenant: its GitHub App, its memory. */
+export type RunnerConnectionName = 'github' | 'memory';
+/** #14: a connection of the tenant: names only, never a value; `github` with its one address and the events no workflow took. */
+export type RunnerConnectionView = {
+    name: RunnerConnectionName;
+    fields: Array<{ name: string; label?: string; secret: boolean; required: boolean; given: boolean }>;
+    missing: string[];
+    complete: boolean;
+    webhook?: { path: string; url?: string } | null;
+    events?: { unrouted: number; contract: number; last?: { repository: string; reason: 'unrouted' | 'contract'; at: string } };
 };
 /**
  * 2.15: the rules of a workflow for a tenant: how long a run may last (minutes; null: no limit), the failed runs in a row
@@ -583,6 +604,21 @@ export class RunnerClient {
     /** 2.9: a new address for a webhook of a workflow; the old one answers 404 from now. */
     rotateWebhook(name: string, trigger: string): Promise<RunnerWorkflowView> {
         return this.request('POST', this.workflowPath(name, `/webhooks/${encodeURIComponent(trigger)}/rotate`));
+    }
+
+    /** #14: a connection of the tenant (its GitHub App, its memory): which values are given, never the values. */
+    connection(name: RunnerConnectionName): Promise<RunnerConnectionView> {
+        return this.request('GET', `/v1/tenant/connections/${name}`);
+    }
+
+    /** #14: sets its values (a string), takes away those given as `null`; the others stay. */
+    setConnection(name: RunnerConnectionName, values: Record<string, string | null>): Promise<RunnerConnectionView> {
+        return this.request('PUT', `/v1/tenant/connections/${name}`, values);
+    }
+
+    /** #14: a new address for the webhook of the GitHub App of the tenant; the old one answers 404 from now. */
+    rotateConnectionWebhook(): Promise<RunnerConnectionView> {
+        return this.request('POST', '/v1/tenant/connections/github/webhook/rotate');
     }
 
     /** 2.9: an `apply` waiting for a person (`rules.approveApply`): it runs, or the object is left as it is. */

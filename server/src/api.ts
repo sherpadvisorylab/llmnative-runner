@@ -14,6 +14,7 @@ import { PERMISSIONS, PROJECT_ID, RegistryError, type KeyRecord, type Permission
 import { migrateTenants } from './migrate.ts';
 import { sendWebResponse, toWebRequest } from './modules.ts';
 import { PACKAGE_KINDS, PACKAGE_MAX_BYTES, PackageError, type ConfigField, type PackageKind } from './packages.ts';
+import { isConnection } from './connections.ts';
 import { runRequestOf, type RunScope } from './run.ts';
 import { RunError, RunService, type RunEvent } from './runs.ts';
 import { WEBHOOK_ID, WEBHOOK_MAX_BODY, WorkflowError } from './workflows.ts';
@@ -50,6 +51,8 @@ import type { Runtime } from './runtime.ts';
 //   GET|PUT /v1/tenant/workflows/<owner>/<name>/rules      (tenant, packages:tenant) 2.15: runMinutes, failuresToError, maxPerGroup
 //   POST /v1/tenant/workflows/<o>/<n>/webhooks/<trigger>/rotate  (tenant, packages:tenant) 2.9: a new address
 //   POST /v1/tenant/workflows/<o>/<n>/applies/<run>/approve|reject  (tenant, run) 2.9: an `apply` waiting for a person
+//   GET|PUT /v1/tenant/connections/<github|memory>       (tenant, packages:tenant) #14: a connection of the tenant, names only
+//   POST /v1/tenant/connections/github/webhook/rotate    (tenant, packages:tenant) #14: a new address for its GitHub App
 //   GET|PUT /v1/platform/notify                          (platform of an app) 2.9: where it hears of the runs of its workflows
 //   POST /v1/run                                         (tenant, run) runs a package switched on, synchronously; 2.8: with
 //                                                        `?wait=<s>` or `?async=true` in the background → 202 { runId, status }
@@ -524,7 +527,8 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
     // those they want.
     async function packages(request: IncomingMessage, response: ServerResponse, caller: Caller, parts: string[]) {
         const [kind, name, more] = parts;
-        if (!kind && request.method === 'GET') return send(response, 200, { packages: runtime.packages.list() });
+        // Runner #14: a key of a project does not see the packages of another tenant.
+        if (!kind && request.method === 'GET') return send(response, 200, { packages: runtime.packages.list().filter((item) => caller.kind !== 'project' || !(item.manifest as { tenant?: string }).tenant || (item.manifest as { tenant?: string }).tenant === caller.key.tenant) });
         if (caller.kind !== 'platform') throw new HttpError(403, 'forbidden');
         const owner = caller.key.app;
         if (!owner) throw new HttpError(403, 'no-app');
@@ -619,6 +623,24 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
             need(caller, 'run');
             const body = await json(request);
             return send(response, 200, await runtime.workflows.decideApply(scope.tenant, workflow, id, action === 'approve', typeof body.reason === 'string' ? body.reason : undefined));
+        }
+        throw new HttpError(404, 'not found');
+    }
+
+    // Runner #14: the connections of a tenant (its GitHub App, its memory): set by its app, never read back.
+    async function tenantConnections(request: IncomingMessage, response: ServerResponse, caller: Caller, parts: string[]) {
+        const scope = scopeOf(request, caller);
+        need(caller, 'packages:tenant');
+        const [name, what, action] = parts;
+        if (!isConnection(name)) throw new HttpError(404, 'not found');
+        if (parts.length === 1 && request.method === 'GET') return send(response, 200, runtime.workflows.connection(scope.tenant, name));
+        if (parts.length === 1 && request.method === 'PUT') {
+            runtime.connections.set(scope.tenant, name, await json(request));
+            log('connection set', { tenant: scope.tenant, connection: name, by: keyName(caller) });
+            return send(response, 200, runtime.workflows.connection(scope.tenant, name));
+        }
+        if (name === 'github' && what === 'webhook' && action === 'rotate' && parts.length === 3 && request.method === 'POST') {
+            return send(response, 200, runtime.workflows.rotateConnection(scope.tenant));
         }
         throw new HttpError(404, 'not found');
     }
@@ -855,6 +877,7 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
             if (area === 'packages') return await packages(request, response, caller, rest);
             if (area === 'tenant' && rest[0] === 'packages') return await tenantPackages(request, response, caller, rest.slice(1));
             if (area === 'tenant' && rest[0] === 'workflows') return await tenantWorkflows(request, response, caller, rest.slice(1));
+            if (area === 'tenant' && rest[0] === 'connections') return await tenantConnections(request, response, caller, rest.slice(1));
             if (area === 'run' && !rest.length && request.method === 'POST') {
                 const scope = scopeOf(request, caller);
                 need(caller, 'run');
@@ -864,6 +887,8 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 if (!asked || context === null) throw new HttpError(400, 'invalid');
                 // 2.9: a workflow started by hand: its input is the event, its command the trigger `run`.
                 if (asked.kind === 'workflow') return send(response, 202, await runtime.workflows.run(scope.tenant, asked.name, asked.command, asked.input));
+                // Runner #14: the agent built in the runner works only in the container its workflow prepares.
+                if (runtime.packages.isBuiltIn(asked.kind, asked.name)) throw new HttpError(403, 'built-in');
                 const given = (body.options && typeof body.options === 'object' ? body.options : {}) as Record<string, unknown>;
                 const writes = given.writes === 'auto' || given.writes === 'hold' ? given.writes : undefined;
                 if (given.writes !== undefined && !writes) throw new HttpError(400, 'invalid');

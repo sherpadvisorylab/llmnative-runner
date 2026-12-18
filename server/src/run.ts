@@ -10,6 +10,7 @@ import type { TenantDefaults } from './defaults.ts';
 import type { LaunchContext } from './launch.ts';
 import type { RunOutcome, RunUsage, PaidBy } from './outcome.ts';
 import { PACKAGE_KINDS, PackageError, PackageStore, FULL_NAME, type AgentManifest, type PackageKind, type PackageSnapshot, type TenantPackages, type ToolManifest, type ToolRuntime, type WorkflowManifest } from './packages.ts';
+import { githubIssuesFiles, isGitHubIssues } from './githubIssues.ts';
 import { validate } from './schema.ts';
 import { writeTar } from './tar.ts';
 import { OPENCODE_GO } from './accounts.ts';
@@ -216,6 +217,11 @@ export type RunnerDeps = {
     maxRuns?: number | (() => number | undefined);
     log: (line: string, details?: Record<string, unknown>) => void;
     now?: () => number;
+    /**
+     * Runner #14: what the hooks of a workflow of a type of the runner get in RUNNER_TOOL_CONFIG (the connections of the
+     * tenant, the workflow of the package); none: nothing.
+     */
+    typeConfig?: (tenant: string, manifest: WorkflowManifest) => Record<string, string>;
 };
 
 export type RunScope = {
@@ -358,7 +364,8 @@ export class PackageRunner {
         const view = this.deps.store.view(request.kind, request.name);
         if (!view) throw new PackageError('no-package', 404);
         if (view.status === 'broken') throw new PackageError('broken', 409, view.problem ? [view.problem] : undefined);
-        if (!this.deps.tenants.isActive(scope.tenant, request.kind, request.name)) throw new PackageError('not-active', 409);
+        // Runner #14: what is built in the runner is switched on for every tenant.
+        if (!this.deps.store.isBuiltIn(request.kind, request.name) && !this.deps.tenants.isActive(scope.tenant, request.kind, request.name)) throw new PackageError('not-active', 409);
         const snapshot = this.deps.store.snapshot(request.kind, request.name);
         if (!snapshot) throw new PackageError('no-package', 404);
         if (snapshot.manifest.kind === 'workflow') throw new PackageError('workflow-is-started', 400);
@@ -712,9 +719,10 @@ export class PackageRunner {
                 name: `runner-hook-${tenant}-${randomBytes(4).toString('hex')}`,
                 owner: tenant,
                 image: this.deps.images[manifest.runtime],
-                files: writeTar(snapshot.files, 'pkg'),
+                // Runner #14: a workflow of a type runs the code of the runner, with the connections of the tenant.
+                files: writeTar(isGitHubIssues(manifest) ? githubIssuesFiles() : snapshot.files, 'pkg'),
                 command,
-                env: { RUNNER_TOOL_CONFIG: JSON.stringify(this.deps.tenants.config(tenant, snapshot.record.name)), RUNNER_HOOK: hook },
+                env: { RUNNER_TOOL_CONFIG: JSON.stringify(isGitHubIssues(manifest) ? this.deps.typeConfig?.(tenant, manifest) ?? {} : this.deps.tenants.config(tenant, snapshot.record.name)), RUNNER_HOOK: hook },
                 network: manifest.network.length > 0,
                 stdin: Buffer.from(JSON.stringify(input), 'utf8'),
                 timeoutMs: manifest.timeoutSeconds * 1000,

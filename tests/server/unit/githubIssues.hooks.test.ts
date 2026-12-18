@@ -1,0 +1,374 @@
+// @vitest-environment node
+import { createHmac } from 'node:crypto';
+import { describe, expect, it } from 'vitest';
+import { failuresInRow } from '../../../server/src/types/githubIssues/answers.ts';
+import type { GitHubApi, TokenPermissions } from '../../../server/src/types/githubIssues/github.ts';
+import { GitHubError } from '../../../server/src/types/githubIssues/github.ts';
+import { AGENT, CLAIM_MINUTES, RUN_MINUTES, apply, choiceOf, ofPackage, prepare, resumeStale, ruleOf, select, verify, type GitHubIssuesConfig } from '../../../server/src/types/githubIssues/hooks.ts';
+import { CONTRACTS, contractOf, type Workflow } from '../../../server/src/types/githubIssues/workflow.ts';
+
+// Runner #14: the hooks of the type `github-issues`, from the workflow package `playbook` of Playbook. They pick the
+// issues as the dispatcher does, prepare the container of the agent with a token of its permissions, and after the run
+// check that the issue moved (a comment and another turn, then a person, when it did not). Only the repositories of the
+// workflow of the package, written for a contract the engine knows.
+
+const WORKFLOW = {
+    workflow: 'Delivery',
+    workflowId: 'delivery',
+    version: 3,
+    workBranch: 'develop',
+    needsPrefix: 'needs:',
+    statusPrefix: 'status:',
+    human: 'human',
+    blocked: 'blocked',
+    interrupted: 'interrupted',
+    answered: { status: 'answered', finalRoutes: [] },
+    agents: {
+        architect: { name: 'Architect', opencodeAgent: 'architect', permissions: { metadata: 'read', issues: 'write', contents: 'read' } },
+        developer: {
+            name: 'Developer', opencodeAgent: 'developer', permissions: { metadata: 'read', issues: 'write', contents: 'write', pull_requests: 'write' }, opensPullRequests: true, effort: 'high',
+            models: [
+                { name: 'Opus', offers: [{ provider: 'claude-code', model: 'opus' }, { provider: 'anthropic', model: 'claude-opus-5-5' }] },
+                { name: 'Kimi', offers: [{ provider: 'opencode-go', model: 'opencode-go/kimi-k3' }] },
+            ],
+        },
+    },
+};
+
+const config: GitHubIssuesConfig = { appId: '1', privateKey: 'pem', webhookSecret: 'hook-secret', memoryUrl: 'https://memory.example.com', memoryKey: 'sm-key', workflowId: 'delivery' };
+
+type FakeIssue = { number: number; state: string; labels: string[]; comments: Array<{ body: string; user: { login: string; type: string }; created_at: string }>; created_at: string };
+
+/** The workflow with the CI gate on the hand-over from the developer to the reviewer (a repository may have no CI). */
+const GATED = {
+    ...WORKFLOW,
+    agents: { ...WORKFLOW.agents, reviewer: { name: 'Reviewer', opencodeAgent: 'reviewer', permissions: { metadata: 'read', issues: 'write', contents: 'read' } } },
+    ci: { needs: 'ci', failed: 'ci-failed', timeoutMinutes: 30, routes: { 'developer-developed-reviewer': { from: 'developer', to: 'reviewer', status: 'developed' } } },
+};
+
+function fakeGitHub(options: { paused?: boolean; priority?: string; openPulls?: number[]; ci?: boolean; dirty?: boolean; workflow?: object | null } = {}) {
+    const issues = new Map<number, FakeIssue>();
+    const tokens: Array<{ repository: string; permissions: TokenPermissions }> = [];
+    const file = (text: string) => ({ content: Buffer.from(text).toString('base64') });
+    const bot = (body: string, at = '2026-12-12T08:00:00Z') => ({ body, user: { login: 'acme-playbook[bot]', type: 'Bot' }, created_at: at });
+    const add = (number: number, labels: string[], comments: FakeIssue['comments'] = []) =>
+        issues.set(number, { number, state: 'open', labels, comments, created_at: new Date(2026, 9, number).toISOString() });
+    const dispatch = options.workflow === undefined ? (options.ci ? GATED : WORKFLOW) : options.workflow;
+    const github: GitHubApi = {
+        async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+            let match: RegExpExecArray | null;
+            if (method === 'GET' && path === '/repos/acme/app') return { default_branch: 'develop' } as T;
+            if (path.startsWith('/repos/acme/app/contents/.playbook/dispatch.json')) {
+                if (dispatch === null) throw new GitHubError('Not Found', 404);
+                return file(JSON.stringify(dispatch)) as T;
+            }
+            if (path.startsWith('/repos/acme/app/contents/.playbook/state.yaml')) return file(`paused: ${!!options.paused}\n${options.priority ? `priority: ${options.priority}\n` : ''}`) as T;
+            if (path.startsWith('/repos/acme/app/pulls?')) return (options.openPulls ?? []).map((issue) => ({ number: 100 + issue, head: { ref: `playbook/issue-${issue}` }, base: { ref: 'develop' } })) as T;
+            if ((match = /^\/repos\/acme\/app\/pulls\/(\d+)$/.exec(path))) return (options.dirty ? { mergeable: false, mergeable_state: 'dirty' } : { mergeable: true, mergeable_state: 'clean' }) as T;
+            if (path.startsWith('/installation/repositories')) return { repositories: [{ full_name: 'acme/app' }] } as T;
+            if (method === 'GET' && path.startsWith('/repos/acme/app/issues?')) {
+                const label = /labels=([^&]+)/.exec(path);
+                if (label) return [...issues.values()].filter((issue) => issue.state === 'open' && issue.labels.includes(decodeURIComponent(label[1]!))).map((issue) => ({ ...issue, comments: issue.comments.length, labels: issue.labels.map((name) => ({ name })) })) as T;
+                return [...issues.values()].filter((issue) => issue.state === 'open').map((issue) => ({ ...issue, comments: issue.comments.length, labels: issue.labels.map((name) => ({ name })) })) as T;
+            }
+            if (/\/dependencies\/blocked_by$/.test(path)) return [] as T;
+            if (path.startsWith('/repos/acme/app/actions/runs?')) return { workflow_runs: [] } as T;
+            if (path.startsWith('/repos/acme/app/actions/workflows')) return { total_count: 0 } as T;
+            if ((match = /^\/repos\/acme\/app\/issues\/(\d+)\/comments\?/.exec(path)) && method === 'GET') return issues.get(Number(match[1]))!.comments as T;
+            if ((match = /^\/repos\/acme\/app\/issues\/(\d+)\/comments$/.exec(path)) && method === 'POST') {
+                issues.get(Number(match[1]))!.comments.push(bot((body as { body: string }).body, '2026-12-12T09:00:00Z'));
+                return {} as T;
+            }
+            if ((match = /^\/repos\/acme\/app\/issues\/(\d+)\/labels\/(.+)$/.exec(path)) && method === 'DELETE') {
+                const issue = issues.get(Number(match[1]))!;
+                issue.labels = issue.labels.filter((name) => name !== decodeURIComponent(match![2]!));
+                return {} as T;
+            }
+            if ((match = /^\/repos\/acme\/app\/issues\/(\d+)\/labels$/.exec(path)) && method === 'POST') {
+                issues.get(Number(match[1]))!.labels.push(...(body as { labels: string[] }).labels);
+                return {} as T;
+            }
+            if ((match = /^\/repos\/acme\/app\/issues\/(\d+)$/.exec(path)) && method === 'GET') {
+                const issue = issues.get(Number(match[1]));
+                if (!issue) throw new GitHubError('Not Found', 404);
+                return { ...issue, node_id: `I_${issue.number}`, comments: issue.comments.length, labels: issue.labels.map((name) => ({ name })) } as T;
+            }
+            throw new Error(`unexpected ${method} ${path}`);
+        },
+        async graphql<T>(): Promise<T> {
+            return { node: { projectItems: { nodes: [] } } } as T;
+        },
+        async turnToken(repository: string, permissions: TokenPermissions) {
+            tokens.push({ repository, permissions });
+            return 'ghs_turn_token';
+        },
+    };
+    return { github, issues, tokens, add, bot };
+}
+
+export const signed = (body: string, event: string, secret = 'hook-secret') => ({
+    request: {
+        method: 'POST',
+        query: {},
+        body,
+        headers: { 'X-GitHub-Event': event, 'X-GitHub-Delivery': 'd-1', 'X-Hub-Signature-256': `sha256=${createHmac('sha256', secret).update(body).digest('hex')}` },
+    },
+});
+const issueEvent = (number: number) => ({ type: 'github', name: 'issues', payload: { action: 'labeled', issue: { number }, repository: { full_name: 'acme/app', default_branch: 'develop' } } });
+
+describe('verify', () => {
+    it('accepts what GitHub signed with the secret of the tenant, only the events the workflow listens to, trimmed', async () => {
+        const body = JSON.stringify({ action: 'labeled', issue: { number: 7, title: 'big', body: 'x'.repeat(1000) }, repository: { full_name: 'acme/app', default_branch: 'develop' }, sender: { login: 'someone' } });
+        const verified = await verify(signed(body, 'issues'), config) as { accept: boolean; event: { name: string; payload: Record<string, unknown> } };
+        expect(verified.accept).toBe(true);
+        expect(verified.event.name).toBe('issues');
+        expect(verified.event.payload).toEqual({ action: 'labeled', issue: { number: 7 }, repository: { full_name: 'acme/app', default_branch: 'develop' } });
+        expect(await verify(signed(body, 'issues', 'another-secret'), config)).toEqual({ accept: false });
+        expect(await verify(signed(body, 'star'), config)).toEqual({ accept: false });
+        expect(await verify(signed(body, 'issues'), { ...config, webhookSecret: '' })).toEqual({ accept: false });
+    });
+
+    it('says where the event goes: the workflow and the contract of the repository, none without a workflow', async () => {
+        const body = JSON.stringify({ action: 'labeled', issue: { number: 7 }, repository: { full_name: 'acme/app' } });
+        expect(await verify(signed(body, 'issues'), config, fakeGitHub().github)).toMatchObject({ accept: true, route: { repository: 'acme/app', workflowId: 'delivery', contract: 1 } });
+        expect(await verify(signed(body, 'issues'), config, fakeGitHub({ workflow: { ...WORKFLOW, workflowId: undefined, contract: 2 } }).github)).toMatchObject({ route: { repository: 'acme/app', contract: 2 } });
+        expect(await verify(signed(body, 'issues'), config, fakeGitHub({ workflow: null }).github)).toMatchObject({ route: { repository: 'acme/app', none: true } });
+    });
+});
+
+describe('select', () => {
+    it('gives an issue on an agent its turn: the built-in agent, the agent of the repository in its input, its priority', async () => {
+        const fake = fakeGitHub({ priority: 'high' });
+        fake.add(7, ['needs:architect', 'status:ready']);
+        const { objects } = await select({ event: issueEvent(7) }, fake.github, config);
+        expect(objects).toEqual([{
+            key: 'acme/app#7',
+            state: 'architect',
+            input: { repository: 'acme/app', issue: 7, agent: 'architect', agentFile: 'architect', name: 'Architect', workBranch: 'develop', opensPullRequests: false },
+            route: { agent: AGENT, command: 'turn' },
+            // A repository of high priority, an issue of normal priority.
+            priority: 7,
+        }]);
+        expect(AGENT).toBe('runner/github-issues-agent');
+    });
+
+    it('an issue left at the CI gate in a repository without CI goes on to its next agent at the event, not at the reconciliation', async () => {
+        const fake = fakeGitHub({ ci: true });
+        const leave = '<!-- playbook {"event":"leave","agent":"developer","route":"developer-developed-reviewer","to":"reviewer","status":"developed","gate":"ci","sha":"abc1234def"} -->\n**Developer** → **Reviewer**';
+        fake.add(7, ['needs:ci', 'status:developed'], [fake.bot(leave)]);
+        const { objects } = await select({ event: issueEvent(7) }, fake.github, config);
+        expect(fake.issues.get(7)!.labels).toEqual(expect.arrayContaining(['needs:reviewer', 'status:developed']));
+        expect(objects).toMatchObject([{ key: 'acme/app#7', state: 'reviewer', input: { agent: 'reviewer' } }]);
+    });
+
+    it('nothing for an issue with a person, nor in a paused repository', async () => {
+        const fake = fakeGitHub();
+        fake.add(7, ['needs:human', 'status:blocked']);
+        expect((await select({ event: issueEvent(7) }, fake.github, config)).objects).toEqual([]);
+        const paused = fakeGitHub({ paused: true });
+        paused.add(8, ['needs:architect']);
+        expect((await select({ event: issueEvent(8) }, paused.github, config)).objects).toEqual([]);
+    });
+
+    it('only the repositories of the workflow of the package, at any start; one of another contract said, never worked', async () => {
+        const starts = [{ event: issueEvent(8) }, { event: { type: 'chain', object: 'acme/app#8' } }, { event: { type: 'run', repository: 'acme/app' } }, { event: { type: 'schedule' } }];
+        for (const start of starts) {
+            const ours = fakeGitHub();
+            ours.add(8, ['needs:architect']);
+            expect(await select(start, ours.github, config)).toMatchObject({ objects: [{ key: 'acme/app#8' }], repositories: { contract: [] } });
+            // Another workflow, or a package of before without the id: not this package's.
+            for (const workflow of [{ ...WORKFLOW, workflowId: 'content' }, { ...WORKFLOW, workflowId: undefined }]) {
+                const other = fakeGitHub({ workflow });
+                other.add(8, ['needs:architect']);
+                expect(await select(start, other.github, config)).toEqual({ objects: [], repositories: { contract: [] } });
+            }
+            const newer = fakeGitHub({ workflow: { ...WORKFLOW, contract: 2 } });
+            newer.add(8, ['needs:architect']);
+            expect(await select(start, newer.github, config)).toEqual({ objects: [], repositories: { contract: ['acme/app'] } });
+        }
+        expect(ofPackage({}, { workflowId: 'content' })).toBe(true);
+        expect(CONTRACTS).toEqual([1]);
+        expect(contractOf({})).toBe(1);
+    });
+
+    it('the rules of the process as the runner gives them (the package, else the tenant of before), else the defaults', () => {
+        expect(ruleOf({ ...config, maxChanges: '3' }, 'maxChanges', 1)).toBe(3);
+        expect(ruleOf(config, 'maxChanges', 1)).toBe(1);
+        expect(ruleOf({ ...config, failuresToBlock: 'x' }, 'failuresToBlock', 2)).toBe(2);
+        expect({ RUN_MINUTES, CLAIM_MINUTES }).toEqual({ RUN_MINUTES: 60, CLAIM_MINUTES: 90 });
+    });
+
+    it('a CR that would open a new pull request starts in the group of its repository; one in flight goes on; past maxChanges it waits', async () => {
+        const fake = fakeGitHub();
+        fake.add(7, ['needs:developer']);
+        const [starter] = (await select({ event: issueEvent(7) }, fake.github, config)).objects;
+        // Its models in order, each on each provider that serves it: the runner takes the first connected with credit.
+        expect(starter).toMatchObject({
+            group: 'acme/app:changes',
+            options: {
+                effort: 'high',
+                models: [
+                    { provider: 'claude-code', model: 'opus', effort: 'high' },
+                    { provider: 'anthropic', model: 'claude-opus-5-5', effort: 'high' },
+                    { provider: 'opencode-go', model: 'opencode-go/kimi-k3', effort: 'high' },
+                ],
+            },
+        });
+
+        const flying = fakeGitHub({ openPulls: [7] });
+        flying.add(7, ['needs:developer']);
+        flying.add(8, ['needs:developer']);
+        const keys = (await select({ event: { type: 'schedule' } }, flying.github, config)).objects;
+        // #7 has its pull request open: it goes on, without a group; #8 waits for it.
+        expect(keys.map((item) => [item.key, item.group])).toEqual([['acme/app#7', undefined]]);
+        // Two at once when the package says so.
+        const two = (await select({ event: { type: 'schedule' } }, flying.github, { ...config, maxChanges: '2' })).objects;
+        expect(two.map((item) => item.key)).toEqual(['acme/app#7', 'acme/app#8']);
+    });
+
+    it('a pull request in conflict hands its CR over, but not while the runner has a turn on it', async () => {
+        const workflow = { ...WORKFLOW, conflicts: { status: 'conflicts', to: 'developer' } };
+        const busy = fakeGitHub({ workflow, openPulls: [7], dirty: true });
+        busy.add(7, ['needs:architect', 'status:in-architect']);
+        await select({ event: { type: 'schedule' }, claimed: ['acme/app#7'] }, busy.github, config);
+        expect(busy.issues.get(7)!.labels).toEqual(['needs:architect', 'status:in-architect']);
+        const free = fakeGitHub({ workflow, openPulls: [7], dirty: true });
+        free.add(7, ['needs:architect', 'status:ready']);
+        await select({ event: { type: 'schedule' } }, free.github, config);
+        expect(free.issues.get(7)!.labels).toEqual(['needs:developer', 'status:conflicts']);
+    });
+
+    it('the schedule looks at every repository, the oldest first among equals; a chain looks at its issue only', async () => {
+        const fake = fakeGitHub();
+        fake.add(9, ['needs:architect']);
+        fake.add(3, ['needs:architect']);
+        expect((await select({ event: { type: 'schedule' } }, fake.github, config)).objects.map((item) => item.key)).toEqual(['acme/app#3', 'acme/app#9']);
+        expect((await select({ event: { type: 'chain', object: 'acme/app#9', agent: AGENT } }, fake.github, config)).objects.map((item) => item.key)).toEqual(['acme/app#9']);
+        expect((await select({ event: { type: 'credit', object: 'acme/app#3', agent: AGENT } }, fake.github, config)).objects.map((item) => item.key)).toEqual(['acme/app#3']);
+        expect((await select({ event: { repository: 'acme/app', issue: 3 } }, fake.github, config)).objects.map((item) => item.key)).toEqual(['acme/app#3']);
+    });
+
+    it("a person's answer hands the issue back to the agent that asked, and gives it its turn", async () => {
+        const fake = fakeGitHub();
+        const leave = `<!-- playbook ${JSON.stringify({ event: 'leave', agent: 'architect', to: 'human', route: 'architect-question', status: 'question' })} -->\nA question.`;
+        fake.add(7, ['needs:human', 'status:question'], [fake.bot(leave)]);
+        const answer = { body: 'Use the second option.', user: { login: 'ale', type: 'User' }, created_at: '2026-12-12T08:30:00Z' };
+        fake.issues.get(7)!.comments.push(answer);
+        const event = { type: 'github', name: 'issue_comment', payload: { action: 'created', issue: { number: 7 }, comment: { body: answer.body, user: answer.user }, repository: { full_name: 'acme/app' } } };
+        const { objects } = await select({ event }, fake.github, config);
+        expect(fake.issues.get(7)!.labels).toEqual(['needs:architect', 'status:answered']);
+        expect(objects.map((item) => item.key)).toEqual(['acme/app#7']);
+    });
+});
+
+describe('a turn that stopped without ending', () => {
+    const claim = `<!-- playbook ${JSON.stringify({ event: 'claim', agent: 'architect', from: 'ready' })} -->\nclaimed`;
+    const workflow = { ...WORKFLOW, paused: false, priority: 'normal' } as unknown as Workflow;
+
+    it('goes back to the status before its claim once the claim is older than a claim of the runner', async () => {
+        const fake = fakeGitHub();
+        fake.add(7, ['needs:architect', 'status:in-architect'], [fake.bot(claim, '2026-12-12T08:00:00Z')]);
+        const issue = { number: 7, state: 'open', comments: 1, labels: ['needs:architect', 'status:in-architect'] };
+        // Younger than a claim: maybe a run still at work.
+        expect(await resumeStale(fake.github, 'acme/app', workflow, issue, Date.parse('2026-12-12T08:00:00Z') + (CLAIM_MINUTES - 1) * 60_000)).toBe(false);
+        expect(await resumeStale(fake.github, 'acme/app', workflow, issue, Date.parse('2026-12-12T08:00:00Z') + (CLAIM_MINUTES + 1) * 60_000)).toBe(true);
+        expect(fake.issues.get(7)!.labels).toEqual(['needs:architect', 'status:ready']);
+        expect(fake.issues.get(7)!.comments.at(-1)!.body).toContain('"event":"interrupted"');
+    });
+});
+
+describe('prepare', () => {
+    it('the repository at the working branch, a token with the permissions of the agent, its secrets named', async () => {
+        const fake = fakeGitHub();
+        const prepared = await prepare({ object: { key: 'acme/app#7', input: { repository: 'acme/app', issue: 7, agent: 'developer' } } }, fake.github, config);
+        expect(fake.tokens).toEqual([{ repository: 'acme/app', permissions: WORKFLOW.agents.developer.permissions }]);
+        expect(prepared.repository).toEqual({ url: 'https://github.com/acme/app.git', ref: 'develop', tokenEnv: 'GITHUB_TOKEN', username: 'x-access-token' });
+        expect(prepared.env).toMatchObject({
+            GITHUB_TOKEN: 'ghs_turn_token', GITHUB_REPOSITORY: 'acme/app', PLAYBOOK_AGENT: 'developer', PLAYBOOK_ISSUE: '7', PLAYBOOK_BRANCH: 'develop',
+            PLAYBOOK_TIMEOUT: String(RUN_MINUTES * 60), GIT_AUTHOR_NAME: 'playbook-developer', PLAYBOOK_MEMORY: JSON.stringify({ url: 'https://memory.example.com', apiKey: 'sm-key' }),
+        });
+        expect(prepared.secret).toEqual(['GITHUB_TOKEN', 'PLAYBOOK_MEMORY']);
+        // Every name the runner takes.
+        for (const name of Object.keys(prepared.env as object)) expect(name).toMatch(/^[A-Z_][A-Z0-9_]{0,63}$/);
+    });
+
+    it('fails for an agent not in the workflow of the repository', async () => {
+        await expect(prepare({ object: { input: { repository: 'acme/app', issue: 7, agent: 'ghost' } } }, fakeGitHub().github, config)).rejects.toThrow(/not in the workflow/);
+    });
+});
+
+describe('apply', () => {
+    const object = { key: 'acme/app#7', input: { repository: 'acme/app', issue: 7, agent: 'developer' } };
+
+    it('nothing to write when the agent moved the issue, whatever its run said', async () => {
+        const fake = fakeGitHub();
+        fake.add(7, ['needs:tester']);
+        expect(await apply({ object, run: { status: 'ok', output: { next: 'tester' } } }, fake.github, config)).toEqual({ moved: true });
+        expect(await apply({ object, run: { status: 'error', error: 'exit' } }, fake.github, config)).toEqual({ moved: true });
+        expect(fake.issues.get(7)!.comments).toEqual([]);
+    });
+
+    it('an issue left where it was: another turn, then a person after failuresToBlock in a row; out of time, a person at once', async () => {
+        const fake = fakeGitHub();
+        fake.add(7, ['needs:developer', 'status:in-developer']);
+        expect(await apply({ object, run: { status: 'ok', output: { summary: 'stopped early' } } }, fake.github, config)).toEqual({ moved: false, failures: 1 });
+        expect(fake.issues.get(7)!.comments.at(-1)!.body).toMatch(/"event":"turn-failed".*\n.*ended without leaving the issue. It runs again \(1\/2\)/);
+        expect(fake.issues.get(7)!.labels).toEqual(['needs:developer', 'status:in-developer']);
+
+        expect(await apply({ object, run: { status: 'error', error: 'clone-failed' } }, fake.github, config)).toEqual({ moved: false, failures: 2 });
+        expect(fake.issues.get(7)!.labels).toEqual(['needs:human', 'status:interrupted']);
+        expect(fake.issues.get(7)!.comments.at(-1)!.body).toContain('the repository could not be cloned');
+
+        const late = fakeGitHub();
+        late.add(8, ['needs:developer']);
+        await apply({ object: { ...object, key: 'acme/app#8', input: { ...object.input, issue: 8 } }, run: { status: 'error', error: 'run-timeout' } }, late.github, config);
+        expect(late.issues.get(8)!.labels).toEqual(['needs:human', 'status:interrupted']);
+        expect(late.issues.get(8)!.comments.at(-1)!.body).toContain('"reason":"timeout"');
+    });
+
+    it('failuresToBlock of the package: a person after the first failure when it says 1', async () => {
+        const fake = fakeGitHub();
+        fake.add(7, ['needs:developer', 'status:in-developer']);
+        await apply({ object, run: { status: 'error', error: 'exit' } }, fake.github, { ...config, failuresToBlock: '1' });
+        expect(fake.issues.get(7)!.labels).toEqual(['needs:human', 'status:interrupted']);
+    });
+
+    it('out of credit is no failure: the issue waits with its agent, back to the status before its claim, said once', async () => {
+        const fake = fakeGitHub();
+        const claim = `<!-- playbook ${JSON.stringify({ event: 'claim', agent: 'developer', from: 'ready' })} -->\nclaimed`;
+        fake.add(7, ['needs:developer', 'status:in-developer'], [fake.bot(claim)]);
+        const until = '2026-12-12T15:00:00.000Z';
+        expect(await apply({ object, run: { status: 'no-credit', until } }, fake.github, config)).toEqual({ moved: false, waiting: 'credit', until });
+        expect(fake.issues.get(7)!.labels).toEqual(['needs:developer', 'status:ready']);
+        const said = fake.issues.get(7)!.comments.at(-1)!.body;
+        expect(said).toContain('"reason":"credit"');
+        expect(said).toContain('after 2026-12-12 15:00 UTC');
+        expect(said).not.toContain('turn-failed');
+        await apply({ object, run: { status: 'no-credit', until } }, fake.github, config);
+        expect(fake.issues.get(7)!.comments).toHaveLength(2);
+    });
+
+    it('counts the failures in a row of the agent from the comments of the issue, across its claims', () => {
+        const marker = (data: object) => ({ body: `<!-- playbook ${JSON.stringify(data)} -->\n…` });
+        const comments = [
+            marker({ event: 'turn-failed', agent: 'developer' }),
+            marker({ event: 'leave', agent: 'architect', to: 'developer' }),
+            marker({ event: 'claim', agent: 'developer' }),
+            marker({ event: 'turn-failed', agent: 'developer' }),
+            { body: 'a note of a person' },
+            marker({ event: 'claim', agent: 'developer' }),
+            marker({ event: 'turn-failed', agent: 'developer' }),
+        ];
+        expect(failuresInRow('developer', comments)).toBe(2);
+        expect(failuresInRow('architect', comments)).toBe(0);
+    });
+});
+
+describe('the model of a run chosen in Agentico', () => {
+    it('the object of select says whose model its run takes, when the package names the project', () => {
+        const agent = { name: 'Fra', opencodeAgent: 'fra', permissions: {}, choice: 'playbook__delivery__developer' };
+        expect(choiceOf({ project: 'acme/crm' }, agent)).toEqual({ project: 'acme/crm', agent: 'playbook__delivery__developer' });
+        expect(choiceOf({}, agent)).toBeUndefined();
+        expect(choiceOf({ project: 'acme/crm' }, { ...agent, choice: undefined })).toBeUndefined();
+    });
+});
