@@ -312,12 +312,20 @@ describe('apply', () => {
         const fake = fakeGitHub();
         fake.add(7, ['needs:developer', 'status:in-developer']);
         expect(await apply({ object, run: { status: 'ok', output: { summary: 'stopped early' } } }, fake.github, config)).toEqual({ moved: false, failures: 1 });
-        expect(fake.issues.get(7)!.comments.at(-1)!.body).toMatch(/"event":"turn-failed".*\n.*ended without leaving the issue. It runs again \(1\/2\)/);
+        expect(fake.issues.get(7)!.comments.at(-1)!.body).toMatch(/"event":"turn-failed".*\n.*ended without leaving the issue. It runs again \(1\/2\)\.\n\n```\nstopped early\n```$/);
         expect(fake.issues.get(7)!.labels).toEqual(['needs:developer', 'status:in-developer']);
 
         expect(await apply({ object, run: { status: 'error', error: 'clone-failed' } }, fake.github, config)).toEqual({ moved: false, failures: 2 });
         expect(fake.issues.get(7)!.labels).toEqual(['needs:human', 'status:interrupted']);
-        expect(fake.issues.get(7)!.comments.at(-1)!.body).toContain('the repository could not be cloned');
+        // Runner #16: a run that printed nothing (the clone failed) gets no empty block.
+        const handed = fake.issues.get(7)!.comments.at(-1)!.body;
+        expect(handed).toContain('the repository could not be cloned');
+        expect(handed).not.toContain('```');
+
+        const empty = fakeGitHub();
+        empty.add(9, ['needs:developer']);
+        await apply({ object: { ...object, key: 'acme/app#9', input: { ...object.input, issue: 9 } }, run: { status: 'error', error: 'clone-failed' } }, empty.github, config);
+        expect(empty.issues.get(9)!.comments.at(-1)!.body).toMatch(/It runs again \(1\/2\)\.$/);
 
         const late = fakeGitHub();
         late.add(8, ['needs:developer']);

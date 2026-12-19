@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.19.1] - 2026-12-19
+
+### Fixed
+- The address of the GitHub App of a tenant answered 404 when every workflow `github-issues` of the tenant was off,
+  so GitHub marked its deliveries failed and the events were not counted (runner #16, found in the first runs on a real
+  runner). It now verifies with a package of the type the tenant sees, on or off, counts the event `unrouted` and
+  answers 202; 404 only for a tenant without any package of the type.
+- The comments `turn-failed` and `limit` of the engine no longer end with an empty code block when the run printed
+  nothing (a clone that failed).
+
 ## [2.19.0] - 2026-12-18
 
 ### Added
