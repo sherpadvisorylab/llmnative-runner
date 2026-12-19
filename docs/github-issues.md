@@ -65,10 +65,12 @@ The GitHub App sends there the events `issues`, `issue_comment`, `workflow_run`,
 
 - the workflow of a package of the tenant switched on (`workflowId`): the event goes to that package (`select`);
 - a repository without `dispatch.json`: ignored;
-- a workflow of no package switched on: counted, `events.unrouted`;
+- a workflow of no package switched on (also when every package of the type of the tenant is off): counted,
+  `events.unrouted`, and the answer is still 202;
 - a contract the runner does not know: counted, `events.contract`;
 
-`events` of `GET /v1/tenant/connections/github` has the two counts and the last one (`{ repository, reason, at }`). The
+The address answers 404 only when the tenant has no package of the type at all. `events` of
+`GET /v1/tenant/connections/github` has the two counts and the last one (`{ repository, reason, at }`). The
 reconciliation of a package looks only at the repositories of the installation whose `workflowId` is its own.
 
 ## The repository

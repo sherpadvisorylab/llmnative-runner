@@ -700,17 +700,21 @@ export class Workflows {
      * Runner #14: a request on the address of the GitHub App of a tenant. `verify` (of any of its workflows
      * `github-issues`: one code) checks it and says the workflow of the repository; the event goes to the package
      * switched on for that workflow. One of a repository without such a package, or of a contract the runner does
-     * not know, is counted and dropped.
+     * not know, is counted and dropped. Runner #16: with every package of the type off the address still answers and
+     * counts (`unrouted`): verified with one the tenant sees, switched on or not; 404 only without any.
      */
     private githubWebhook(tenant: string, request: { method: string; headers: Record<string, string>; query: Record<string, string>; body: string }): 202 | 404 | 429 {
         if (!this.deps.tenantIds().includes(tenant)) return 404;
-        const packages = this.deps.tenants.active(tenant).workflows
-            .map((workflow) => this.snapshot(workflow))
+        const seen = this.deps.store.list()
+            .filter((view) => view.kind === 'workflow')
+            .map((view) => this.snapshot(view.name))
             .filter((snapshot): snapshot is Snapshot => !!snapshot && isGitHubIssues(snapshot.manifest) && this.sees(tenant, snapshot));
-        if (!packages.length) return 404;
+        if (!seen.length) return 404;
+        const active = new Set(this.deps.tenants.active(tenant).workflows);
+        const packages = seen.filter((snapshot) => active.has(snapshot.record.name));
         if (this.overLimit(tenant)) return 429;
         this.track((async () => {
-            const verified = await this.deps.runner.hook(tenant, packages[0]!, 'verify', { hook: 'verify', trigger: GITHUB_ISSUES_WEBHOOK, request });
+            const verified = await this.deps.runner.hook(tenant, packages[0] ?? seen[0]!, 'verify', { hook: 'verify', trigger: GITHUB_ISSUES_WEBHOOK, request });
             if (!verified.ok) {
                 this.deps.log('webhook not verified', { tenant, connection: 'github', error: verified.error });
                 return;

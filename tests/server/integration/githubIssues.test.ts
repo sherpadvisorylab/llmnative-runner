@@ -198,7 +198,7 @@ describe('workflows github-issues (#14)', () => {
 
     it('each event to the workflow of its repository; one of a workflow off, or of another contract, counted and dropped', async () => {
         const calls: Array<{ hook: string; input: any; spec: ToolSpec }> = [];
-        const { runtime, call, acme, register, connect, post } = await paired({ hook: githubHooks(calls) });
+        const { runtime, call, app, acme, register, connect, post } = await paired({ hook: githubHooks(calls) });
         await register('delivery', flow('delivery', 'delivery'));
         await register('content', flow('content', 'content'));
         await connect();
@@ -224,8 +224,23 @@ describe('workflows github-issues (#14)', () => {
         // The schedule finds the repositories of another contract: the view says them.
         await runtime.workflows.launch('acme', 'playbook/delivery', 'reconcile', { type: 'schedule' });
         expect((await call('GET', '/v1/tenant/workflows/playbook/delivery', { key: acme })).json.githubIssues.contract).toEqual(['acme/old']);
-        // No workflow github-issues switched on: the address answers 404.
+        // Runner #16: every workflow github-issues off: the address still answers, verifies with a package the tenant
+        // sees and counts the event; no select, no run. A bad signature is not counted.
         await call('PUT', '/v1/tenant/packages', { key: acme, body: { workflows: [] } });
+        const before = calls.length;
+        expect((await post(path, 'acme/app')).status).toBe(202);
+        expect((await post(path, 'acme/app', false)).status).toBe(202);
+        await runtime.workflows.idle();
+        expect(calls.slice(before).map((item) => item.hook)).toEqual(['verify', 'verify']);
+        expect((await call('GET', '/v1/tenant/connections/github', { key: acme })).json.events).toMatchObject({ unrouted: 2, contract: 1, last: { repository: 'acme/app', reason: 'unrouted' } });
+        // Switched on again, the next event of its repository runs.
+        await call('PUT', '/v1/tenant/packages', { key: acme, body: { workflows: ['playbook/delivery'] } });
+        expect((await post(path, 'acme/app')).status).toBe(202);
+        await runtime.workflows.idle();
+        expect(calls.slice(before).map((item) => item.hook)).toEqual(['verify', 'verify', 'verify', 'select']);
+        // No package of the type at all: 404.
+        await call('PUT', '/v1/tenant/packages', { key: acme, body: { workflows: [] } });
+        for (const name of ['delivery', 'content']) expect((await call('DELETE', `/v1/packages/workflow/${name}`, { key: app })).status).toBe(200);
         expect((await post(path, 'acme/app')).status).toBe(404);
     });
 

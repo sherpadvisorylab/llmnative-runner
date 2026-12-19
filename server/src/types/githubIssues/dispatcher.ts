@@ -555,7 +555,7 @@ export class Dispatcher {
         if (failures < this.options.failuresToBlock && kind === 'error') {
             this.failures.set(key, failures);
             await this.github.request('POST', `${base}/comments`, {
-                body: `${MARKER({ event: 'turn-failed', agent })}\nThe turn of **${name}** failed: ${why}. It runs again (${failures}/${this.options.failuresToBlock}).\n\n\`\`\`\n${tail}\n\`\`\``,
+                body: `${MARKER({ event: 'turn-failed', agent })}\nThe turn of **${name}** failed: ${why}. It runs again (${failures}/${this.options.failuresToBlock}).${tail ? `\n\n\`\`\`\n${tail}\n\`\`\`` : ''}`,
             });
             return;
         }
@@ -569,7 +569,7 @@ export class Dispatcher {
         await this.github.request('POST', `${base}/labels`, { labels: [workflow.needsPrefix + workflow.human, workflow.statusPrefix + status] });
         const said = kind === 'error' ? `${failures} turns of **${name}** failed in a row, the last because ${why}` : `the turn of **${name}** stopped: ${why}`;
         await this.github.request('POST', `${base}/comments`, {
-            body: `${MARKER({ event: 'limit', agent: 'dispatcher', of: agent, reason: kind, ...(before ? { was: before } : {}) })}\n**Dispatcher** → **Human** · ${workflow.statusPrefix}${status} · ${said}. A person looks at it, then runs it again (hands it back with \`${workflow.needsPrefix}${agent}\`).\n\n\`\`\`\n${tail}\n\`\`\``,
+            body: `${MARKER({ event: 'limit', agent: 'dispatcher', of: agent, reason: kind, ...(before ? { was: before } : {}) })}\n**Dispatcher** → **Human** · ${workflow.statusPrefix}${status} · ${said}. A person looks at it, then runs it again (hands it back with \`${workflow.needsPrefix}${agent}\`).${tail ? `\n\n\`\`\`\n${tail}\n\`\`\`` : ''}`,
         });
         this.log('issue handed to a person', { issue: key, agent, failures });
         this.announce({ type: 'handed', at: this.at(), repository, issue: number, agent, failures });
