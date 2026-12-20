@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.19.2] - 2026-12-20
+
+### Fixed
+- The CI gate of an issue was settled twice, two equal comments `gate`, when the two labels of a leave came as two
+  events at once (runner #18, found in the runs on a real runner): each `select` of a workflow `github-issues` moved the
+  same issue. The launches of a repository now go one at a time, from `select` to the claims of its objects; those of
+  other repositories, and the schedule, side by side.
+- A pull request that no longer merged after a push to the working branch was handed over only at the next
+  reconciliation (up to ten minutes): GitHub was still working out whether it merged, and the look again a minute later
+  was lost with the container of the hook. It is now asked again in the same look, three times three seconds apart.
+
 ## [2.19.1] - 2026-12-19
 
 ### Fixed

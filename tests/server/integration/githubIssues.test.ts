@@ -59,6 +59,7 @@ const playbookOfBefore = () => [
 /** Where the repositories of the tests go: by their name, as `verify` reads their dispatch.json. */
 const ROUTES: Record<string, object> = {
     'acme/app': { workflowId: 'delivery', contract: 1 },
+    'acme/api': { workflowId: 'delivery', contract: 1 },
     'acme/blog': { workflowId: 'content', contract: 1 },
     'acme/new': { workflowId: 'delivery', contract: 2 },
     'acme/plain': { none: true },
@@ -242,6 +243,37 @@ describe('workflows github-issues (#14)', () => {
         await call('PUT', '/v1/tenant/packages', { key: acme, body: { workflows: [] } });
         for (const name of ['delivery', 'content']) expect((await call('DELETE', `/v1/packages/workflow/${name}`, { key: app })).status).toBe(200);
         expect((await post(path, 'acme/app')).status).toBe(404);
+    });
+
+    it('runner #18: the selects of a repository one at a time, those of another side by side', async () => {
+        const calls: Array<{ hook: string; input: any; spec: ToolSpec }> = [];
+        const base = githubHooks(calls);
+        const inside = new Map<string, number>();
+        const most = new Map<string, number>();
+        let together = 0;
+        let mostTogether = 0;
+        const hook: Hook = async (name, input, spec) => {
+            if (name !== 'select') return base(name, input, spec);
+            const repository = input.event?.payload?.repository?.full_name as string;
+            inside.set(repository, (inside.get(repository) ?? 0) + 1);
+            most.set(repository, Math.max(most.get(repository) ?? 0, inside.get(repository)!));
+            mostTogether = Math.max(mostTogether, ++together);
+            await wait(80);
+            inside.set(repository, inside.get(repository)! - 1);
+            together -= 1;
+            return base(name, input, spec);
+        };
+        const { runtime, call, acme, register, connect, post } = await paired({ hook });
+        await register('delivery', flow('delivery', 'delivery'));
+        await connect();
+        await call('PUT', '/v1/tenant/packages', { key: acme, body: { workflows: ['playbook/delivery'] } });
+        const path = (await call('GET', '/v1/tenant/connections/github', { key: acme })).json.webhook.path;
+        for (const repository of ['acme/app', 'acme/app', 'acme/api', 'acme/app']) expect((await post(path, repository)).status).toBe(202);
+        await until(() => calls.filter((item) => item.hook === 'select').length, (count) => count === 4);
+        await runtime.workflows.idle();
+        expect(calls.filter((item) => item.hook === 'select').map((item) => item.input.event.payload.repository.full_name).sort()).toEqual(['acme/api', 'acme/app', 'acme/app', 'acme/app']);
+        expect(most.get('acme/app')).toBe(1);
+        expect(mostTogether).toBe(2);
     });
 
     it('an issue gets its turn with the built-in agent; select is told the issues it has a turn on', async () => {

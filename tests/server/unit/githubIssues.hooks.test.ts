@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { createHmac } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { failuresInRow } from '../../../server/src/types/githubIssues/answers.ts';
 import type { GitHubApi, TokenPermissions } from '../../../server/src/types/githubIssues/github.ts';
 import { GitHubError } from '../../../server/src/types/githubIssues/github.ts';
@@ -46,7 +46,10 @@ const GATED = {
     ci: { needs: 'ci', failed: 'ci-failed', timeoutMinutes: 30, routes: { 'developer-developed-reviewer': { from: 'developer', to: 'reviewer', status: 'developed' } } },
 };
 
-function fakeGitHub(options: { paused?: boolean; priority?: string; openPulls?: number[]; ci?: boolean; dirty?: boolean; workflow?: object | null } = {}) {
+function fakeGitHub(options: { paused?: boolean; priority?: string; openPulls?: number[]; ci?: boolean; dirty?: boolean; workflow?: object | null; settling?: number } = {}) {
+    /** Runner #18: GitHub still working out whether the pull requests merge, for this many asks. */
+    let settling = options.settling ?? 0;
+    const asked = { pulls: 0 };
     const issues = new Map<number, FakeIssue>();
     const tokens: Array<{ repository: string; permissions: TokenPermissions }> = [];
     const file = (text: string) => ({ content: Buffer.from(text).toString('base64') });
@@ -64,7 +67,7 @@ function fakeGitHub(options: { paused?: boolean; priority?: string; openPulls?: 
             }
             if (path.startsWith('/repos/acme/app/contents/.playbook/state.yaml')) return file(`paused: ${!!options.paused}\n${options.priority ? `priority: ${options.priority}\n` : ''}`) as T;
             if (path.startsWith('/repos/acme/app/pulls?')) return (options.openPulls ?? []).map((issue) => ({ number: 100 + issue, head: { ref: `playbook/issue-${issue}` }, base: { ref: 'develop' } })) as T;
-            if ((match = /^\/repos\/acme\/app\/pulls\/(\d+)$/.exec(path))) return (options.dirty ? { mergeable: false, mergeable_state: 'dirty' } : { mergeable: true, mergeable_state: 'clean' }) as T;
+            if ((match = /^\/repos\/acme\/app\/pulls\/(\d+)$/.exec(path))) return (asked.pulls += 1, settling-- > 0 ? { mergeable: null } : options.dirty ? { mergeable: false, mergeable_state: 'dirty' } : { mergeable: true, mergeable_state: 'clean' }) as T;
             if (path.startsWith('/installation/repositories')) return { repositories: [{ full_name: 'acme/app' }] } as T;
             if (method === 'GET' && path.startsWith('/repos/acme/app/issues?')) {
                 const label = /labels=([^&]+)/.exec(path);
@@ -103,7 +106,7 @@ function fakeGitHub(options: { paused?: boolean; priority?: string; openPulls?: 
             return 'ghs_turn_token';
         },
     };
-    return { github, issues, tokens, add, bot };
+    return { github, issues, tokens, add, bot, asked };
 }
 
 export const signed = (body: string, event: string, secret = 'hook-secret') => ({
@@ -236,6 +239,31 @@ describe('select', () => {
         free.add(7, ['needs:architect', 'status:ready']);
         await select({ event: { type: 'schedule' } }, free.github, config);
         expect(free.issues.get(7)!.labels).toEqual(['needs:developer', 'status:conflicts']);
+    });
+
+    it('runner #18: a pull request GitHub is still working out is asked again in the same look, a few seconds apart', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout'] });
+        try {
+            const workflow = { ...WORKFLOW, conflicts: { status: 'conflicts', to: 'developer' } };
+            const settling = fakeGitHub({ workflow, openPulls: [7], dirty: true, settling: 2 });
+            settling.add(7, ['needs:reviewer', 'status:developed']);
+            const push = { type: 'github', name: 'push', payload: { ref: 'refs/heads/develop', repository: { full_name: 'acme/app', default_branch: 'develop' }, commits: [] } };
+            const looked = select({ event: push }, settling.github, config);
+            await vi.advanceTimersByTimeAsync(10_000);
+            await looked;
+            expect(settling.asked.pulls).toBe(3);
+            expect(settling.issues.get(7)!.labels).toEqual(['needs:developer', 'status:conflicts']);
+            expect(settling.issues.get(7)!.comments.at(-1)!.body).toContain('"event":"conflict"');
+            // Still not worked out after the tries: nothing moved, the next look decides.
+            const unknown = fakeGitHub({ workflow, openPulls: [7], dirty: true, settling: 10 });
+            unknown.add(7, ['needs:reviewer', 'status:developed']);
+            const again = select({ event: push }, unknown.github, config);
+            await vi.advanceTimersByTimeAsync(10_000);
+            await again;
+            expect(unknown.issues.get(7)!.labels).toEqual(['needs:reviewer', 'status:developed']);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it('the schedule looks at every repository, the oldest first among equals; a chain looks at its issue only', async () => {

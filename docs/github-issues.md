@@ -73,6 +73,11 @@ The address answers 404 only when the tenant has no package of the type at all. 
 `GET /v1/tenant/connections/github` has the two counts and the last one (`{ repository, reason, at }`). The
 reconciliation of a package looks only at the repositories of the installation whose `workflowId` is its own.
 
+The events of one repository go to `select` one at a time, each up to the claims of the issues it found (runner #18): two
+events a moment apart (the two labels of a leave) never move the same issue twice. Those of other repositories, and
+the schedule, go side by side. A pull request GitHub is still working out (a push a moment ago) is asked again in the
+same look, three times three seconds apart, before its conflicts wait for the next reconciliation.
+
 ## The repository
 
 What the studio writes in a repository, and the engine reads.

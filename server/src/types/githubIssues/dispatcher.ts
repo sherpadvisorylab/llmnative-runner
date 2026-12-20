@@ -105,6 +105,13 @@ const SPEC_MAX = 50_000;
 const MARKER = (data: object) => `<!-- playbook ${JSON.stringify(data)} -->`;
 /** When GitHub has not yet worked out whether a pull request merges: looked at again after this. */
 const CONFLICTS_AGAIN_MS = 60_000;
+/**
+ * Runner #18: a pull request GitHub is still working out (a push a moment ago) is asked again a few times in the same
+ * look, a few seconds apart: the hooks of a package run in a container that ends with the event, and a later look
+ * (`CONFLICTS_AGAIN_MS`) is only for the dispatcher of before, which stays.
+ */
+const CONFLICTS_TRIES = 3;
+const CONFLICTS_TRY_MS = 3_000;
 /** The tries of a turn on accounts that run out of credit, before it goes to a person. */
 const MAX_CREDIT_TRIES = 6;
 /** While an item waits at the CI gate, its repository is looked at again after this. */
@@ -126,6 +133,7 @@ export class Dispatcher {
     private readonly log: Log;
     private readonly turnLog: TurnLog;
     private readonly now: () => number;
+    private readonly pause: (ms: number) => Promise<void>;
     /** Resolves when no turn is running and none is waiting: for tests and a graceful stop. */
     private idle: Array<() => void> = [];
     /** The repositories whose pull requests are looked at again shortly (GitHub was still working out whether they merge). */
@@ -143,7 +151,7 @@ export class Dispatcher {
     /** The pictures of the turns, published by the dispatcher (§ pictures.ts), and where a turn sends them; none: the turn publishes them itself. */
     private readonly pictures?: { turns: TurnPictures; url: string };
 
-    constructor(deps: { github: GitHubApi; runTurn: RunTurn; failures: FailureStore; options: DispatcherOptions; log: Log; turnLog: TurnLog; now?: () => number; mask?: (text: string) => string; sizes?: SizeStore; stats?: (names: string[]) => Promise<Record<string, TurnStats>>; fetchMemory?: typeof fetch; pictures?: { turns: TurnPictures; url: string } }) {
+    constructor(deps: { github: GitHubApi; runTurn: RunTurn; failures: FailureStore; options: DispatcherOptions; log: Log; turnLog: TurnLog; now?: () => number; pause?: (ms: number) => Promise<void>; mask?: (text: string) => string; sizes?: SizeStore; stats?: (names: string[]) => Promise<Record<string, TurnStats>>; fetchMemory?: typeof fetch; pictures?: { turns: TurnPictures; url: string } }) {
         this.pictures = deps.pictures;
         this.fetchMemory = deps.fetchMemory ?? fetch;
         this.sizes = deps.sizes;
@@ -156,6 +164,7 @@ export class Dispatcher {
         this.log = deps.log;
         this.turnLog = deps.turnLog;
         this.now = deps.now ?? (() => Date.now());
+        this.pause = deps.pause ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     }
 
     /** Turns running and waiting, and the last turns: what the studio shows as it is now. */
@@ -716,7 +725,12 @@ export class Dispatcher {
             if (!number || pull.base?.ref !== workflow.workBranch) continue;
             const key = issueKey(repository, number);
             try {
-                const detail = await this.github.request<{ mergeable: boolean | null; mergeable_state?: string }>('GET', `/repos/${repository}/pulls/${pull.number}`);
+                const ask = () => this.github.request<{ mergeable: boolean | null; mergeable_state?: string }>('GET', `/repos/${repository}/pulls/${pull.number}`);
+                let detail = await ask();
+                for (let tries = 0; detail.mergeable === null && tries < CONFLICTS_TRIES; tries += 1) {
+                    await this.pause(CONFLICTS_TRY_MS);
+                    detail = await ask();
+                }
                 if (detail.mergeable === null) {
                     unknown = true;
                     continue;
