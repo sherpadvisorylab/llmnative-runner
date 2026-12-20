@@ -210,6 +210,21 @@ export type WorkflowsDeps = {
 
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 
+/**
+ * Runner #18: the repository an event of a workflow `github-issues` is about: one of GitHub (its payload), a run asked
+ * for a repository, a chain or a retry for credit of an issue (`owner/repo#n`). None: the schedule, all of them.
+ */
+export function repositoryOfEvent(event: unknown): string | undefined {
+    if (!object(event)) return undefined;
+    if (typeof event.repository === 'string' && event.repository) return event.repository;
+    if (object(event.payload) && object(event.payload.repository) && typeof event.payload.repository.full_name === 'string') return event.payload.repository.full_name;
+    if (typeof event.object === 'string') {
+        const hash = event.object.lastIndexOf('#');
+        if (hash > 0) return event.object.slice(0, hash);
+    }
+    return undefined;
+}
+
 function readJson<T>(file: string, fallback: T): T {
     try {
         return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) as T : fallback;
@@ -233,6 +248,8 @@ export class Workflows {
     private readonly pending = new Set<Promise<unknown>>();
     /** The notifications of each app, one after the other: in their order, even when one is tried again. */
     private readonly outbox = new Map<string, Promise<void>>();
+    /** Runner #18: the `select` of a workflow `github-issues`, one at a time per repository (see `lane`). */
+    private readonly lanes = new Map<string, Promise<unknown>>();
     private timer?: ReturnType<typeof setInterval>;
     private unwatch?: () => void;
 
@@ -782,8 +799,41 @@ export class Workflows {
 
     // ── the engine ────────────────────────────────────────────────────────────────────────────────────────
 
-    /** An event of a trigger: `select`, then for each object its route, its claim and the run of its agent. */
+    /**
+     * An event of a trigger: `select`, then for each object its route, its claim and the run of its agent.
+     * Runner #18: the events of a repository move its issues on GitHub in `select` (the CI gate, the conflicts), and
+     * two of them at once would each move the same issue. For a workflow `github-issues` the launches of a repository
+     * go one at a time, from `select` to the claims of its objects (the next `select` is told them); those of other
+     * repositories, and the schedule, side by side.
+     */
     async launch(tenant: string, workflow: string, trigger: string, event: unknown, chain?: { key: string; agent: string; step: number }): Promise<WorkflowLaunch> {
+        const lane = isGitHubIssues(this.activeSnapshot(tenant, workflow).manifest) ? `${tenant}|${workflow}|${repositoryOfEvent(event) ?? '*'}` : undefined;
+        const release = await this.enterLane(lane);
+        try {
+            return await this.launchNow(tenant, workflow, trigger, event, chain, release);
+        } finally {
+            release();
+        }
+    }
+
+    /** Waits for the launches before it in the lane; the function it gives lets the next one go (once). */
+    private async enterLane(lane: string | undefined): Promise<() => void> {
+        if (!lane) return () => undefined;
+        const before = this.lanes.get(lane);
+        let open!: () => void;
+        const mine = new Promise<void>((resolve) => { open = resolve; });
+        this.lanes.set(lane, mine);
+        if (before) await before;
+        let left = false;
+        return () => {
+            if (left) return;
+            left = true;
+            if (this.lanes.get(lane) === mine) this.lanes.delete(lane);
+            open();
+        };
+    }
+
+    private async launchNow(tenant: string, workflow: string, trigger: string, event: unknown, chain: { key: string; agent: string; step: number } | undefined, release: () => void): Promise<WorkflowLaunch> {
         const snapshot = this.activeSnapshot(tenant, workflow);
         const { manifest } = snapshot;
         const scope = this.deps.scopeOf(tenant, workflow);
@@ -870,6 +920,8 @@ export class Workflows {
             }
             steps.push({ tenant, workflow, trigger, event, object: item, agent, ...(route.command ? { command: route.command } : {}), step: chain?.step ?? 1, status: 'running' });
         }
+        // Its objects claimed: the next launch of the lane may go.
+        release();
         // 2.10: the container of each agent prepared, all together, just before its run; one that fails is no run.
         const started = await Promise.all(steps.map(async (step) => {
             let prepared: PreparedContainer | undefined;
