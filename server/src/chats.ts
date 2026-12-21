@@ -32,7 +32,12 @@ export type ChatEvent =
     | { type: 'done'; outcome?: RunOutcome }
     /** `after` (2.13.1): for a harness stopped as silent, what it was doing last. */
     | { type: 'error'; message: string; outcome?: RunOutcome; after?: string }
-    | { type: 'tool-call'; id: string; name: string; input: Record<string, unknown> };
+    | { type: 'tool-call'; id: string; name: string; input: Record<string, unknown> }
+    /** Runner #22: questions with choices of the agent of a chat; the answers come with the next message. */
+    | { type: 'question'; id: string; questions: ChatQuestion[] };
+
+/** Runner #22: a question of an agent to the person, with its choices. */
+export type ChatQuestion = { question: string; header?: string; options?: Array<{ label: string; description?: string }>; multiple?: boolean };
 
 /**
  * A tool of the client the harness may call (the MCP Tool format). `endsTurn`: once the client answered it, the
@@ -164,7 +169,10 @@ export function dockerChatHost(command = 'docker', network?: string, limits: Age
             void run(['exec', '-u', '0', name, 'sh', '-c', 'mkdir -p "$1" && chmod 777 "$1"', 'sh', dir]).then(() => {
                 const child = spawn(command, ['cp', '-', `${name}:${dir}`], { env: { PATH: process.env.PATH, DOCKER_HOST: process.env.DOCKER_HOST }, stdio: ['pipe', 'ignore', 'ignore'] });
                 child.on('error', reject);
-                child.on('close', (code) => (code === 0 ? resolve() : reject(new Error('the files could not be copied'))));
+                // Runner #22: `docker cp` makes them root's; given back to the user of the harness, who works on them.
+                child.on('close', (code) => (code === 0
+                    ? void run(['exec', '-u', '0', name, 'sh', '-c', 'chown -R "$(stat -c %u:%g /work 2>/dev/null || echo 10001:10001)" "$1" 2>/dev/null; true', 'sh', dir]).then(() => resolve())
+                    : reject(new Error('the files could not be copied'))));
                 child.stdin.end(tar);
             });
         }),
@@ -392,6 +400,8 @@ type Chat = {
     files?: boolean;
     /** 2.10: its container prepared by a workflow: these variables in its environment, these values never said. */
     prepared?: { env: Record<string, string>; secret: string[] };
+    /** Runner #22: what is kept of it before its container goes (the work area of an agent chat). */
+    beforeClose?: () => Promise<void>;
 };
 
 /** 2.10: the repository a workflow gives the container of its agent (`prepare`): `tokenEnv` and `username` checked by their form. */
@@ -464,7 +474,7 @@ export class ServerChats {
     }
 
     /** A chat of a person (or of the tenant): its container started, idle until a message. */
-    async start(id: string, user: string | undefined, tools?: unknown, label: { app?: string; project?: string } = {}, options: { files?: boolean; prepared?: { env: Record<string, string>; secret: string[] } } = {}): Promise<{ id: string }> {
+    async start(id: string, user: string | undefined, tools?: unknown, label: { app?: string; project?: string } = {}, options: { files?: boolean; prepared?: { env: Record<string, string>; secret: string[] }; continued?: boolean; beforeClose?: () => Promise<void> } = {}): Promise<{ id: string }> {
         if (!CHAT_ID.test(id)) throw new ChatError('invalid', 400);
         const existing = this.chats.get(id);
         if (existing) {
@@ -481,7 +491,7 @@ export class ServerChats {
         await this.deps.host.start(container, this.deps.image, this.deps.tenant).catch(() => {
             throw new ChatError('failed', 502);
         });
-        this.chats.set(id, { id, ...(user ? { user } : {}), label, container, messages: 0, busy: false, lastActive: this.now(), tools: this.deps.toolsUrl ? toolsOf(tools) : [], token: randomBytes(24).toString('hex'), calls: new Map(), ...(options.files ? { files: true } : {}), ...(options.prepared ? { prepared: options.prepared } : {}) });
+        this.chats.set(id, { id, ...(user ? { user } : {}), label, container, messages: options.continued ? 1 : 0, busy: false, lastActive: this.now(), tools: this.deps.toolsUrl ? toolsOf(tools) : [], token: randomBytes(24).toString('hex'), calls: new Map(), ...(options.files ? { files: true } : {}), ...(options.prepared ? { prepared: options.prepared } : {}), ...(options.beforeClose ? { beforeClose: options.beforeClose } : {}) });
         this.deps.log('chat started', { tenant: this.deps.tenant, chat: id, ...(user ? { user } : {}), ...label });
         return { id };
     }
@@ -493,11 +503,13 @@ export class ServerChats {
     }
 
     /** 2.10: the repository its workflow gave, cloned in the work area of a chat; false when it could not be (nothing said of why). */
-    async clone(id: string, repository: ChatRepository): Promise<boolean> {
+    async clone(id: string, repository: ChatRepository, env: Record<string, string> = {}): Promise<boolean> {
         const chat = this.chats.get(id);
         if (!chat) return false;
         const code = await this.deps.host.exec(chat.container, cloneScript(repository), {
             ...(chat.prepared?.env ?? {}),
+            // Runner #22: variables for the clone only (the token of an agent chat), in no message after it.
+            ...env,
             RUNNER_REPO_URL: repository.url,
             ...(repository.ref ? { RUNNER_REPO_REF: repository.ref } : {}),
         }, () => undefined).catch(() => 1);
@@ -517,6 +529,11 @@ export class ServerChats {
 
     get host(): ChatHost {
         return this.deps.host;
+    }
+
+    /** Runner #22: whether a chat is answering now. */
+    isBusy(id: string): boolean {
+        return !!this.chats.get(id)?.busy;
     }
 
     /** Whether a chat is there for this person. */
@@ -732,6 +749,8 @@ export class ServerChats {
         const chat = this.chats.get(id);
         if (!chat) return false;
         this.chats.delete(id);
+        // Runner #22: what is kept of it (its work area) taken before its container goes; never in the way of closing.
+        if (chat.beforeClose) await chat.beforeClose().catch((error: Error) => this.deps.log('chat not kept', { tenant: this.deps.tenant, chat: id, error: error.message }));
         await this.deps.host.remove(chat.container);
         this.deps.log('chat closed', { tenant: this.deps.tenant, chat: id });
         return true;

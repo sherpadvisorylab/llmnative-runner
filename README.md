@@ -100,6 +100,17 @@ under way as `error: interrupted`; those waiting for a person stay. Without `wai
 synchronous, as in 2.7: its writes run as they come. 2.9: `options.writes: "auto"` runs them without stopping for
 a person and keeps them in the run (`approvedBy: "auto"`); `"hold"` holds them (the default in the background).
 
+### Agent chats (2.20)
+
+A chat of an agent of the organization (`client.chats.start(id, { agent, repository, env, keepDays })`, a key of the
+organization, never one of a person): the agent `harness` of a package works with a person in its own container, on
+the repository cloned at its start (the token in `env`, named by `tokenEnv`, used for the clone only), with its skills,
+its tools that read, its own commands, and Python 3 with `uv`. When it needs a choice of the person it asks with a
+`question` event; the answers come with the next message (`answers`). `chats.files` and `chats.file` read what it
+wrote or changed, while it is open and after. When it closes (by the client, idle for 30 minutes, a restart) its work
+area and its conversation are kept for `keepDays` (7 by default): the next message opens it again where it was.
+`close(id, { forget: true })` takes it away.
+
 ### Workflows (2.9)
 
 A **workflow** is work in the background that starts by itself: a package (`kind: "workflow"`) with its triggers

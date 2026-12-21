@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [Unreleased]
+
+### Added
+- Agent chats (runner #22): `POST /v1/chats` with `agent` opens a chat of an agent `harness` of a package for the
+  organization: the repository cloned at its start with a token used for the clone only (never kept, never in a
+  message), its skills and its tools that read, its questions with choices as `question` events answered with the next
+  message (`answers`), its files readable at any time (`GET /v1/chats/<id>/files`, `…/files/<path>`). Its work area and
+  the conversation of its harness are kept when it closes, for `keepDays`, and given back at its next message;
+  `DELETE /v1/chats/<id>?forget=true` takes them away. Client: `chats.start` with `RunnerAgentChatOptions`,
+  `chats.send` with `answers`, `chats.close` with `forget`, `chats.files`, `chats.file`.
+- Python 3 and `uv` (0.14.0, `UV_PYTHON_DOWNLOADS=never`) in the harness image, for the scripts of the skills.
+
+### Fixed
+- The files copied in a container of a chat (the work area of a session, the skills of a package) were root's: the
+  harness could not change them. They are now its user's.
+
 ## [2.19.3] - 2026-12-21
 
 ### Fixed

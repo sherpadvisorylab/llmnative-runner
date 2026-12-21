@@ -62,6 +62,7 @@ components:
         - { type: object, properties: { type: { const: reasoning }, text: { type: string } } }
         - { type: object, properties: { type: { const: step }, id: { type: string }, label: { type: string }, status: { enum: [running, done] } } }
         - { type: object, properties: { type: { const: tool-call }, id: { type: string }, name: { type: string }, input: { type: object } } }
+        - { type: object, description: 'Runner #22, an agent chat: questions of its agent, answered with the next message (answers by this id)', properties: { type: { const: question }, id: { type: string }, questions: { type: array, items: { type: object, properties: { question: { type: string }, header: { type: string }, options: { type: array, items: { type: object, properties: { label: { type: string }, description: { type: string } } } }, multiple: { type: boolean } } } } } }
         - { type: object, properties: { type: { const: done } } }
         - { type: object, properties: { type: { const: error }, message: { type: string, description: 'no-credit:<date> when every account ran out' } } }
         - { type: object, properties: { type: { const: ping } }, description: every 15 seconds while the harness works }
@@ -413,9 +414,42 @@ paths:
       responses: { '200': { description: '{ deleted }' } }
   /v1/chats:
     post:
-      summary: (chat) A chat of the person; tools need chat:tools
-      requestBody: { content: { application/json: { schema: { type: object, properties: { id: { type: string, pattern: '^[a-f0-9]{8}$' }, tools: { type: array } }, required: [id] } } } }
-      responses: { '201': { description: '{ id }' }, '429': { description: busy } }
+      summary: "(chat) A chat of the person; tools need chat:tools. Runner #22: with agent (chat + run, a key of the tenant, never of a person), a chat of an agent of a package switched on: repository cloned at its start (the variable named by tokenEnv for the clone only: never kept nor in a message), env in every message, secret never kept, its skills and its read tools, the tool question; kept keepDays (1-30, default 7) after it closes, given back at its next message. The same id again: 200 resumed"
+      requestBody: { content: { application/json: { schema: { type: object, properties: { id: { type: string, pattern: '^[a-f0-9]{8}
+  /v1/chats/{id}/messages:
+    post:
+      summary: (chat) A message; the reply as NDJSON lines (ChatEvent)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { text: { type: string }, model: { type: object, description: 'Runner #22: optional in an agent chat (the choice of its start, then as a run)', properties: { provider: { type: string }, model: { type: string }, variant: { type: string }, effort: { type: string } } }, answers: { type: object, description: 'Runner #22, an agent chat: { <id of a question event>: [[choices of each question]] }; without, its questions are dropped' }, attachments: { type: array }, tools: { type: array, description: 'Since 2.1: the tools of the chat from this message on (same shape as at the start); absent = the ones it had' } }, required: [text, model] } } } }
+      responses: { '200': { description: NDJSON, content: { application/x-ndjson: { schema: { $ref: '#/components/schemas/ChatEvent' } } } } }
+  /v1/chats/{id}/calls/{call}:
+    post:
+      summary: (chat) What the client gave for a call of one of its tools
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }, { name: call, in: path, required: true, schema: { type: string } }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { result: {}, isError: { type: boolean } } } } } }
+      responses: { '200': { description: '{ answered }' } }
+  /v1/chats/{id}/stop:
+    post:
+      summary: (chat) Stops the reply being written
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: '{ stopped }' } }
+  /v1/chats/{id}:
+    delete:
+      summary: "(chat) Closes a chat (its container removed); runner #22, an agent chat: its work area and conversation kept unless forget=true"
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }, { name: forget, in: query, schema: { type: boolean } }]
+      responses: { '200': { description: '{ closed, forgotten? }' } }
+  /v1/chats/{id}/files:
+    get:
+      summary: "(chat, run; runner #22) The files an agent chat wrote or changed (git status of its clone, or every file without one): text only, 1 MB each and 5 MB together (cut). live: from its container now; else as they were when it closed"
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: '{ files: [{ path, status: new|modified, bytes }], cut, live, at? }' }, '404': { description: no-chat } }
+  /v1/chats/{id}/files/{path}:
+    get:
+      summary: "(chat, run; runner #22) One of them, with its content"
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }, { name: path, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: '{ path, status, content }' }, '404': { description: 'no-chat, no-file' } }
+ }, tools: { type: array }, agent: { type: string, description: 'owner/name' }, command: { type: string }, repository: { type: object, properties: { url: { type: string }, ref: { type: string }, tokenEnv: { type: string }, username: { type: string } } }, env: { type: object }, secret: { type: array, items: { type: string } }, keepDays: { type: integer, minimum: 1, maximum: 30 }, choice: { type: object, properties: { project: { type: string }, agent: { type: string } }, description: 'The model the tenant chose (GET|PUT /v1/choices) for its messages without one' } }, required: [id] } } } }
+      responses: { '200': { description: '{ id, resumed } (an agent chat there already)' }, '201': { description: '{ id }' }, '403': { description: 'tenant-only, built-in' }, '404': { description: no-package }, '409': { description: 'exists, not-active, not-harness, not-for-chats, tool-not-active, broken' }, '429': { description: busy }, '502': { description: clone-failed } }
   /v1/chats/{id}/messages:
     post:
       summary: (chat) A message; the reply as NDJSON lines (ChatEvent)
