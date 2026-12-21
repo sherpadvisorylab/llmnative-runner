@@ -11,7 +11,7 @@
 # For a machine reading it, some lines are `NAME=value`: STEP=<phase>, RUNNER_URL=, PAIRING_CODE=, RUNNER_ERROR=.
 set -eu
 
-VERSION="2.19.3"
+VERSION="2.20.0"
 DIR="/opt/llmnative-runner"
 DOMAIN=""
 MAX_CHATS=""

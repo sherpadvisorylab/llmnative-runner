@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
-## [Unreleased]
+## [2.20.0] - 2026-12-21
 
 ### Added
 - Agent chats (runner #22): `POST /v1/chats` with `agent` opens a chat of an agent `harness` of a package for the
