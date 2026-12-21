@@ -48,6 +48,11 @@ export interface RunnerConfig {
      * studio); the others wait in their queue. None: only the chats of each tenant limit them.
      */
     maxRuns?: number;
+    /** Runner #25: the folder of the host for the backups of the services of the machine, and how many are kept per service. */
+    backupDir: string;
+    backupKeep: number;
+    /** Runner #25: the image of the throwaway containers of the services (sh, tar, gzip, stat). */
+    serviceImage: string;
 }
 
 export class ConfigError extends Error {}
@@ -71,6 +76,13 @@ export function imageOf(env: Vars): { image?: RunnerImage } {
     const repository = (env.RUNNER_IMAGE ?? '').trim();
     const version = (env.RUNNER_IMAGE_VERSION ?? '').trim();
     return IMAGE_REPOSITORY.test(repository) && IMAGE_VERSION.test(version) ? { image: { repository, version } } : {};
+}
+
+/** Runner #25: BACKUP_DIR, an absolute folder of the host. */
+function backupDirOf(given: string | undefined): string {
+    const dir = (given || '/opt/llmnative-runner/backups').replace(/\/+$/, '');
+    if (!/^\/[A-Za-z0-9._@+-]+(\/[A-Za-z0-9._@+-]+)*$/.test(dir) || dir.split('/').includes('..')) throw new ConfigError('BACKUP_DIR must be an absolute folder of the host');
+    return dir;
 }
 
 export function readConfig(env: Vars = process.env): RunnerConfig {
@@ -100,5 +112,8 @@ export function readConfig(env: Vars = process.env): RunnerConfig {
         workspaceTtlHours: positive(env, 'WORKSPACE_TTL_HOURS', 72),
         webhooksPerMinute: positive(env, 'WEBHOOKS_PER_MINUTE', 60),
         ...(env.MAX_RUNS ? { maxRuns: positive(env, 'MAX_RUNS', 1) } : {}),
+        backupDir: backupDirOf(env.BACKUP_DIR),
+        backupKeep: positive(env, 'BACKUP_KEEP', 5),
+        serviceImage: env.SERVICE_IMAGE || env.TOOL_IMAGE_NODE || 'node:24-slim',
     };
 }

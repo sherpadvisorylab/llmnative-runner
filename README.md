@@ -160,6 +160,13 @@ back. `GET` (and `rules` in the view of the workflow) says those in force and wh
 in `limits.json` of the volume over `MAX_RUNS`, `AGENT_MEMORY` and `AGENT_CPUS`; `null` goes back to the environment.
 `GET /v1/platform/limits` (and `limits` in the status) says those in force and where each comes from.
 
+**2.21: the services of the machine.** A container of the same installation (a memory next to the runner) becomes
+a service of the machine with its labels: `llmnative.service=memory`, `llmnative.service.data=/data` (the mount of its
+data), `llmnative.service.secret=/data/api-key` (a secret it made for itself) and, if only some apps may use it,
+`llmnative.service.apps=playbook`. A platform key lists them (`GET /v1/platform/services`), saves the data of one before
+an update (`POST …/memory/backup`: stopped, its volume in `BACKUP_DIR` as `memory-<date>.tgz`, the last `BACKUP_KEEP`
+kept, `restart: true` to start it again) and reads its secret (`POST …/memory/secret/reveal`, never logged).
+
 **2.13: the workers of the machine.** `MAX_RUNS` limits the agents of the runs at work at once on the whole runner,
 every tenant together: the others wait in their queue and start as one ends (`load.runs` and `load.maxRuns` in
 `GET /v1/platform/status`). Empty: as before, only the chats of each tenant (`MAX_CHATS_PER_TENANT`) limit them.

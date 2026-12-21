@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { extname, join, normalize, sep } from 'node:path';
 import { USER_ID, isAccountProvider, type AccountProvider, type Scope } from './accounts.ts';
 import { ChatError, chatFilesOf } from './chats.ts';
+import { ServiceError } from './services.ts';
 import { CompletionError, completionRequestOf, offerOf } from './completions.ts';
 import { contextOf, systemOf } from './launch.ts';
 import { isDefaultProvider, providerDefaultOf } from './defaults.ts';
@@ -202,6 +203,8 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
     }
 
     const keyName = (caller: Caller) => (caller.kind === 'admin' ? 'admin' : caller.key.id);
+    /** Runner #25: the app of a platform key (the services it may see); none for the admin and keys without one. */
+    const appOf = (caller: Caller) => (caller.kind === 'platform' ? caller.key.app : undefined);
 
     async function platform(request: IncomingMessage, response: ServerResponse, caller: Caller, parts: string[]) {
         platformOnly(caller);
@@ -215,6 +218,8 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 ...(runtime.config.publicUrl ? { url: runtime.config.publicUrl } : {}),
                 load: runtime.load(),
                 machine: await readMachine(),
+                // Runner #25: the services of the machine the key sees, by name and state.
+                ...(runtime.services ? { services: await runtime.services.summary(appOf(caller), caller.kind === 'admin') } : {}),
                 // 2.14: the limits in force and where each comes from.
                 limits: runtime.limits.view(),
                 ...(caller.kind === 'platform' && caller.key.app ? { app: caller.key.app } : {}),
@@ -238,6 +243,21 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                     if (error instanceof LimitsError) throw new HttpError(400, 'invalid', { problems: error.problems });
                     throw error;
                 }
+            }
+        }
+        // Runner #25: the services of the machine: their list, the backup of their data, their secret.
+        if (what === 'services') {
+            const services = runtime.services;
+            if (!services) throw new HttpError(409, 'no-docker');
+            const app = appOf(caller);
+            const admin = caller.kind === 'admin';
+            if (!id && request.method === 'GET') return send(response, 200, { services: await services.list(app, admin) });
+            if (id && sub === 'backup' && !subId && request.method === 'POST') {
+                const body = await json(request);
+                return send(response, 200, await services.backup(id, app, keyName(caller), body.restart === true, admin));
+            }
+            if (id && sub === 'secret' && subId === 'reveal' && request.method === 'POST') {
+                return send(response, 200, { value: await services.secret(id, app, keyName(caller), admin) });
             }
         }
         // 2.5: the update of the runner by itself, asked by a platform key (an admin of an app).
@@ -987,7 +1007,7 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
             if (error instanceof PackageError) return send(response, error.status, { error: error.message, ...(error.problems ? { problems: error.problems } : {}) });
             if (error instanceof RunError) return send(response, error.status, { error: error.message });
             if (error instanceof WorkflowError) return send(response, error.status, { error: error.message, ...(error.problems ? { problems: error.problems } : {}) });
-            if (error instanceof RegistryError || error instanceof ChatError) return send(response, error.status, { error: error.message });
+            if (error instanceof RegistryError || error instanceof ChatError || error instanceof ServiceError) return send(response, error.status, { error: error.message });
             if (error instanceof CompletionError) return send(response, error.status, { error: error.message, ...(error.until ? { until: error.until } : {}) });
             log('request failed', { error: (error as Error).message });
             send(response, 500, { error: 'failed' });
