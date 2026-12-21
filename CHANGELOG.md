@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [Unreleased]
+
+### Changed
+- An agent chat opens an agent with `chat: false` too (runner #22, Agentico CR-084): the app names it on purpose, as the
+  agent of its sessions that it does not offer in its chats. Until 2.20.0 `chat: false` was never enforced by the
+  runner; 2.20.0 refused it in agent chats (`not-for-chats`), which is gone.
+
 ## [2.21.0] - 2026-12-21
 
 ### Added

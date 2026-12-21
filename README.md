@@ -173,6 +173,7 @@ every tenant together: the others wait in their queue and start as one ends (`lo
 
 **2.12: agents of a workflow only.** An agent says `chat: false` in its manifest when it exists for a workflow only
 (it works in the container its workflow prepares): the catalog keeps it, and the apps do not offer it in their chats.
+2.21.1: an agent chat opens it all the same, as the agent of the sessions of an app that names it on purpose.
 
 **2.11: models in order, credit in the workflows.** A run (and an object of `select`) may name its models in order,
 `options.models: [{ provider, model, effort? }]`: the runner takes the first on a provider connected with credit. In a
