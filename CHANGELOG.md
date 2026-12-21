@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
-## [Unreleased]
+## [2.21.0] - 2026-12-21
 
 ### Added
 - The services of the machine (runner #25): a container on the Docker of the runner labelled `llmnative.service=<name>`,
