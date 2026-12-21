@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
-## [Unreleased]
+## [2.21.1] - 2026-12-22
 
 ### Changed
 - An agent chat opens an agent with `chat: false` too (runner #22, Agentico CR-084): the app names it on purpose, as the
