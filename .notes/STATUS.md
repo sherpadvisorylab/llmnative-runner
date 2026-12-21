@@ -2,7 +2,7 @@
 
 | Versione | Stato | Note |
 |---|---|---|
-| 2.19.2 | 🚧 in corso | Issue #18: il controllo CI di un'issue chiuso una volta sola (i lanci di un repository uno alla volta, da `select` ai claim); una PR che dopo un push non si unisce più passa al risolutore dei conflitti nello stesso giro (tre domande a GitHub, tre secondi l'una dall'altra), non alla riconciliazione. |
+| 2.19.2 | ✅ pubblicata | Issue #18: il controllo CI di un'issue chiuso una volta sola (i lanci di un repository uno alla volta, da `select` ai claim); una PR che dopo un push non si unisce più passa al risolutore dei conflitti nello stesso giro (tre domande a GitHub, tre secondi l'una dall'altra), non alla riconciliazione. |
 | 2.19.1 | ✅ pubblicata | Issue #16: l'indirizzo dell'App di un tenant con tutti i workflow `github-issues` spenti risponde 202 e conta `unrouted` (prima 404); 404 solo senza pacchetti del tipo. Commenti dei turni falliti senza blocco di codice vuoto. |
 | 2.19.0 | ✅ pubblicata | Issue #14: il workflow su issue di GitHub come tipo del runner (`github-issues`): il motore di Playbook e il suo agente nel runner, pacchetti senza codice e di un tenant, connessioni `github` e `memory` del tenant con un solo webhook smistato per repository, contratto versionato, copia dalla configurazione di `playbook`. |
 | 2.18.0 | ✅ pubblicata | Issue #13: l'immagine di un runner costruito FROM llmnative-runner (`RUNNER_IMAGE`, `RUNNER_IMAGE_VERSION`) in `/health` e nello stato, e l'aggiornamento da sé alle versioni di quell'immagine (agentico#50). |
