@@ -149,7 +149,7 @@ describe('the chats of an agent', () => {
         expect(JSON.stringify(given.lines)).not.toContain(GITHUB_TOKEN);
     });
 
-    it('refuses what is not for it: a person, an agent not for chats, a clone that fails, an id of another agent', async () => {
+    it('refuses what is not for it: a person, an agent not there, a repository with credentials, an id of another agent; takes one with chat: false', async () => {
         const given = await start();
         await ready(given);
         const asPerson = await given.call('POST', '/v1/chats', { key: given.key, headers: { 'x-runner-user': 'ada' }, body: { id: 'a1b2c3d4', agent: 'cms/designer' } });
@@ -163,7 +163,8 @@ describe('the chats of an agent', () => {
 
         const off = await start();
         await ready(off, [], { chat: false });
-        expect((await off.call('POST', '/v1/chats', { key: off.key, body: { id: 'a1b2c3d4', agent: 'cms/designer' } })).json).toMatchObject({ error: 'not-for-chats' });
+        // 2.21.1: an agent the apps do not offer in their chats (chat: false) is opened on purpose.
+        expect((await off.call('POST', '/v1/chats', { key: off.key, body: { id: 'a1b2c3d4', agent: 'cms/designer' } }))).toMatchObject({ status: 201, json: { id: 'a1b2c3d4' } });
     });
 
     it('asks with choices: a question event, the answers with the next message', async () => {

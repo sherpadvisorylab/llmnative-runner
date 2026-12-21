@@ -445,8 +445,9 @@ export class PackageRunner {
     // ── Runner #22: the agents of the chats ──────────────────────────────────────────────────────────────────
 
     /**
-     * An agent "harness" a chat of the tenant works with: switched on, not built in, not only for workflows; its
-     * command (the only one, or the one named), its instruction, its skills and its tools, read now.
+     * An agent "harness" a chat of the tenant works with: switched on, not built in; its command (the only one, or the
+     * one named), its instruction, its skills and its tools, read now. 2.21.1: `chat: false` too (an agent the apps do
+     * not offer in their chats, as the kits of the sessions of an app): the app opening an agent chat names it on purpose.
      */
     agentForChat(scope: RunScope, name: string, commandName?: string): AgentForChat {
         const view = this.deps.store.view('agent', name);
@@ -458,7 +459,6 @@ export class PackageRunner {
         if (!snapshot || snapshot.manifest.kind !== 'agent') throw new PackageError('no-package', 404);
         const manifest = snapshot.manifest;
         if (manifest.execution !== 'harness') throw new PackageError('not-harness', 409);
-        if (manifest.chat === false) throw new PackageError('not-for-chats', 409);
         const command = this.commandOf(manifest, { kind: 'agent', name, input: {}, ...(commandName ? { command: commandName } : {}) });
         const tools = new Map<string, AgentChatTool>();
         const off: string[] = [];
