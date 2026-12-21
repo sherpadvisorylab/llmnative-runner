@@ -4,6 +4,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { AccountsRegistry } from './accounts.ts';
+import { AgentChats } from './agentChats.ts';
 import { DefaultsRegistry } from './defaults.ts';
 import { ModelChoices } from './choices.ts';
 import type { Updater } from './update.ts';
@@ -82,6 +83,8 @@ export class Runtime {
     readonly background: RunService;
     /** 2.9: the workflows: their triggers, their engine, what their apps hear. */
     readonly workflows: Workflows;
+    /** Runner #22: the chats of the agents of the tenants, and what is kept of them. */
+    readonly agentChats: AgentChats;
     readonly deps: RuntimeDeps;
     /** 2.14: MAX_RUNS, AGENT_MEMORY, AGENT_CPUS as the platform set them (the environment under them). */
     readonly limits: PlatformLimits;
@@ -122,6 +125,13 @@ export class Runtime {
             maxQueuedPerTenant: deps.config.maxQueuedPerTenant,
             retentionDays: deps.config.runRetentionDays,
             workspaceTtlHours: deps.config.workspaceTtlHours,
+            ...(deps.now ? { now: deps.now } : {}),
+        });
+        this.agentChats = new AgentChats({
+            dataDir: dir,
+            runner: this.runs,
+            choice: (tenant, key) => this.choices.find(tenant, key),
+            log: deps.log,
             ...(deps.now ? { now: deps.now } : {}),
         });
         this.workflows = new Workflows({
@@ -262,6 +272,7 @@ export class Runtime {
     async sweep() {
         for (const tenant of this.tenants.values()) await tenant.chats.sweep();
         this.background.sweep();
+        this.agentChats.sweep((tenant, id) => !!this.tenants.get(tenant)?.chats.has(id, undefined));
     }
 
     async stop() {

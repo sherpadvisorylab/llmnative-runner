@@ -2,6 +2,7 @@
 
 | Versione | Stato | Note |
 |---|---|---|
+| 2.20.0 | 🔧 in lavoro | Issue #22: le chat d'agente: un agente di un pacchetto, un repository clonato (token solo per il clone), l'area di lavoro e la conversazione tenute alla chiusura per `keepDays` e ridate al messaggio dopo, le domande con scelte (`question`), i file letti (`/files`); Python 3 e `uv` nell'immagine. Da provare su un runner vero: clone, ripresa con `--continue` dopo la chiusura, `uv run` di una skill. |
 | 2.19.3 | ✅ pubblicata | Issue #20: un turno che ha lasciato l'issue non è un fallimento anche se il controllo CI l'ha già rimandata al suo agente (`leftInTurn` dai commenti, dopo l'inizio della run); un repository con una CR ancora al controllo CI riguardato dal runner dopo un minuto (`repositories.again` di `select`), non da un timer del container dell'evento. |
 | 2.19.2 | ✅ pubblicata | Issue #18: il controllo CI di un'issue chiuso una volta sola (i lanci di un repository uno alla volta, da `select` ai claim); una PR che dopo un push non si unisce più passa al risolutore dei conflitti nello stesso giro (tre domande a GitHub, tre secondi l'una dall'altra), non alla riconciliazione. |
 | 2.19.1 | ✅ pubblicata | Issue #16: l'indirizzo dell'App di un tenant con tutti i workflow `github-issues` spenti risponde 202 e conta `unrouted` (prima 404); 404 solo senza pacchetti del tipo. Commenti dei turni falliti senza blocco di codice vuoto. |

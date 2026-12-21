@@ -391,19 +391,79 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
         throw new HttpError(404, 'not found');
     }
 
-    async function chats(request: IncomingMessage, response: ServerResponse, caller: Caller, parts: string[]) {
+    /** Runner #22: a stream of events of a message (NDJSON), a ping every 15 s; the client gone: the message stopped. */
+    async function streamMessage(response: ServerResponse, stop: () => void, run: (emit: (event: unknown) => void) => Promise<void>) {
+        response.writeHead(200, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-cache, no-transform', 'x-accel-buffering': 'no' });
+        const alive = setInterval(() => response.write(`${JSON.stringify({ type: 'ping' })}\n`), 15_000);
+        let finished = false;
+        response.on('close', () => {
+            if (!finished) stop();
+        });
+        await run((event) => response.write(`${JSON.stringify(event)}\n`)).catch((error: Error) => {
+            response.write(`${JSON.stringify({ type: 'error', message: error.message })}\n`);
+        });
+        finished = true;
+        clearInterval(alive);
+        response.end();
+    }
+
+    /**
+     * Runner #22: the chats of an agent of the tenant: an agent of a package, a repository cloned, its work area kept
+     * between its containers, its questions as events, its files readable. A key of the tenant, never one of a person.
+     */
+    async function agentChats(request: IncomingMessage, response: ServerResponse, caller: Caller, scope: Scope, parts: string[], url: URL, given?: Record<string, unknown>) {
+        need(caller, 'run');
+        if (scope.user) throw new HttpError(403, 'tenant-only');
+        const chats = runtime.agentChats;
+        const tenant = runtime.tenant(scope.tenant)!;
+        const runScope = runScopeOf(scope, caller, request);
+        const [id, action, ...rest] = parts;
+        if (!id && request.method === 'POST') {
+            const body = given ?? await json(request);
+            const load = runtime.load();
+            if (load.chats >= load.maxChats && !tenant.chats.has(String(body.id ?? ''), undefined) && !(await tenant.chats.closeIdle(undefined))) throw new HttpError(429, 'busy');
+            const started = await chats.start(runScope, body);
+            return send(response, started.resumed ? 200 : 201, started);
+        }
+        if (!id || !chats.has(scope.tenant, id)) throw new HttpError(404, 'no-chat');
+        if (!action && request.method === 'DELETE') {
+            const forget = url.searchParams.get('forget') === 'true';
+            return send(response, 200, { closed: await chats.close(runScope, id, forget), ...(forget ? { forgotten: true } : {}) });
+        }
+        if (action === 'stop' && request.method === 'POST') return send(response, 200, { stopped: await tenant.chats.stop(id) });
+        if (action === 'files' && request.method === 'GET') {
+            const files = await chats.files(runScope, id);
+            if (!rest.length) return send(response, 200, { ...files, files: files.files.map(({ path, status, content }) => ({ path, status, bytes: Buffer.byteLength(content, 'utf8') })) });
+            const path = rest.join('/');
+            const file = files.files.find((item) => item.path === path);
+            if (!file) throw new HttpError(404, 'no-file');
+            return send(response, 200, file);
+        }
+        if (action === 'messages' && request.method === 'POST') {
+            const body = await json(request, MAX_CHAT_MESSAGE);
+            const files = chatFilesOf(body.attachments);
+            if (!files) throw new HttpError(400, 'invalid-files');
+            return streamMessage(response, () => void tenant.chats.stop(id), (emit) => chats.send(runScope, id, body, files, emit));
+        }
+        throw new HttpError(404, 'not found');
+    }
+
+    async function chats(request: IncomingMessage, response: ServerResponse, caller: Caller, parts: string[], url: URL) {
         const scope = scopeOf(request, caller);
         need(caller, 'chat');
         const tenant = runtime.tenant(scope.tenant)!;
         const [id, action, callId] = parts;
+        // Runner #22: a chat of an agent (POST with `agent`, or the id of one).
         if (!id && request.method === 'POST') {
             const body = await json(request);
+            if (body.agent !== undefined) return agentChats(request, response, caller, scope, parts, url, body);
             if (body.tools !== undefined) need(caller, 'chat:tools');
             const load = runtime.load();
             // The runner full: a new chat of a person takes the place of their idle chat used least lately, if any.
             if (load.chats >= load.maxChats && !tenant.chats.has(String(body.id ?? ''), scope.user) && !(await tenant.chats.closeIdle(scope.user))) throw new HttpError(429, 'busy');
             return send(response, 201, await tenant.chats.start(String(body.id ?? ''), scope.user, body.tools, labelOf(request)));
         }
+        if (id && !scope.user && runtime.agentChats.has(scope.tenant, id)) return agentChats(request, response, caller, scope, parts, url);
         if (!id || !tenant.chats.has(id, scope.user)) throw new HttpError(404, 'no-chat');
         if (!action && request.method === 'DELETE') return send(response, 200, { closed: await tenant.chats.close(id) });
         if (action === 'stop' && request.method === 'POST') return send(response, 200, { stopped: await tenant.chats.stop(id) });
@@ -873,7 +933,7 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 if (!completion) throw new HttpError(400, 'invalid');
                 return send(response, 200, await runtime.tenant(scope.tenant)!.completions.complete(completion, { key: keyName(caller), ...(scope.user ? { user: scope.user } : {}), label: labelOf(request) }));
             }
-            if (area === 'chats') return await chats(request, response, caller, rest);
+            if (area === 'chats') return await chats(request, response, caller, rest, url);
             if (area === 'packages') return await packages(request, response, caller, rest);
             if (area === 'tenant' && rest[0] === 'packages') return await tenantPackages(request, response, caller, rest.slice(1));
             if (area === 'tenant' && rest[0] === 'workflows') return await tenantWorkflows(request, response, caller, rest.slice(1));

@@ -237,6 +237,20 @@ export type RunScope = {
     chats?: ServerChats;
 };
 
+/** Runner #22: a tool of the agent of a chat, as its harness names it. */
+export type AgentChatTool = { fullName: string; manifest: ToolManifest; snapshot: PackageSnapshot & { manifest: ToolManifest } };
+
+/** Runner #22: an agent "harness" a chat works with, read when the chat opens. */
+export type AgentForChat = {
+    name: string;
+    manifest: AgentManifest;
+    command: string;
+    instruction: string;
+    skills: Array<{ path: string; data: Buffer }>;
+    /** Its tools by the name its harness gives them. */
+    tools: Map<string, AgentChatTool>;
+};
+
 /** The name a tool of a package has for a harness (MCP takes no `/`): `cms/read_sitemap` → `cms__read_sitemap`. */
 export const harnessToolName = (fullName: string) => fullName.replace('/', '__').slice(0, 64);
 
@@ -426,6 +440,54 @@ export class PackageRunner {
     private missingConfig(tenant: string, name: string, manifest: ToolManifest): string[] {
         const config = this.deps.tenants.config(tenant, name);
         return manifest.config.filter((field) => field.required && !(field.name in config)).map((field) => field.name);
+    }
+
+    // ── Runner #22: the agents of the chats ──────────────────────────────────────────────────────────────────
+
+    /**
+     * An agent "harness" a chat of the tenant works with: switched on, not built in, not only for workflows; its
+     * command (the only one, or the one named), its instruction, its skills and its tools, read now.
+     */
+    agentForChat(scope: RunScope, name: string, commandName?: string): AgentForChat {
+        const view = this.deps.store.view('agent', name);
+        if (!view) throw new PackageError('no-package', 404);
+        if (view.status === 'broken') throw new PackageError('broken', 409, view.problem ? [view.problem] : undefined);
+        if (this.deps.store.isBuiltIn('agent', name)) throw new PackageError('built-in', 403);
+        if (!this.deps.tenants.isActive(scope.tenant, 'agent', name)) throw new PackageError('not-active', 409);
+        const snapshot = this.deps.store.snapshot('agent', name);
+        if (!snapshot || snapshot.manifest.kind !== 'agent') throw new PackageError('no-package', 404);
+        const manifest = snapshot.manifest;
+        if (manifest.execution !== 'harness') throw new PackageError('not-harness', 409);
+        if (manifest.chat === false) throw new PackageError('not-for-chats', 409);
+        const command = this.commandOf(manifest, { kind: 'agent', name, input: {}, ...(commandName ? { command: commandName } : {}) });
+        const tools = new Map<string, AgentChatTool>();
+        const off: string[] = [];
+        for (const tool of manifest.tools) {
+            const fullName = PackageStore.toolName(snapshot.record.owner, tool);
+            const toolView = this.deps.store.view('tool', fullName);
+            const toolSnapshot = this.deps.store.snapshot('tool', fullName);
+            if (!toolView || toolView.status !== 'ready' || !this.deps.tenants.isActive(scope.tenant, 'tool', fullName) || !toolSnapshot || toolSnapshot.manifest.kind !== 'tool') {
+                off.push(fullName);
+                continue;
+            }
+            tools.set(harnessToolName(fullName), { fullName, manifest: toolSnapshot.manifest, snapshot: toolSnapshot as PackageSnapshot & { manifest: ToolManifest } });
+        }
+        if (off.length) throw new PackageError('tool-not-active', 409, off);
+        return {
+            name, manifest, command: command.name, tools,
+            instruction: snapshot.files.find((file) => file.path === command.instruction)?.data.toString('utf8') ?? '',
+            skills: snapshot.files.filter((file) => file.path.startsWith('skills/')),
+        };
+    }
+
+    /** The model of a message of an agent chat: the choice of the tenant for its project and agent first, then as a run. */
+    chatModel(agent: AgentForChat, scope: RunScope, choice?: RunModel): { provider: CompletionProvider; model: string; effort?: string } {
+        return this.modelOf(agent.manifest, { kind: 'agent', name: agent.name, input: {}, ...(choice ? { options: { models: [choice] } } : {}) }, scope);
+    }
+
+    /** A tool of the agent of a chat, called by its harness: run as a tool of R1, waiting for room among those of its tenant. */
+    chatTool(tool: AgentChatTool, input: Record<string, unknown>, scope: RunScope): Promise<{ status: 'ok' | 'error'; output?: unknown; error?: string; problems?: string[] }> {
+        return this.toolForAgent(tool, input, scope, { kind: 'tool', name: tool.fullName, input });
     }
 
     private commandOf(manifest: AgentManifest, request: RunRequest) {

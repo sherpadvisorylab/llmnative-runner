@@ -280,8 +280,32 @@ export type RunnerChatEvent =
     | { type: 'reasoning'; text: string }
     | { type: 'step'; id: string; label: string; status: 'running' | 'done' }
     | { type: 'tool-call'; id: string; name: string; input: Record<string, unknown> }
+    /** Runner #22: questions of the agent of a chat, answered with the next message (`answers`, by this id). */
+    | { type: 'question'; id: string; questions: RunnerChatQuestion[] }
     | { type: 'done'; outcome?: RunnerOutcome }
     | { type: 'error'; message: string; outcome?: RunnerOutcome };
+
+/** Runner #22: a question of the agent of a chat, with its choices. */
+export type RunnerChatQuestion = { question: string; header?: string; options?: Array<{ label: string; description?: string }>; multiple?: boolean };
+
+/**
+ * Runner #22: a chat of an agent of the tenant (a key of the tenant, not of a person): the agent of a package switched
+ * on, the repository cloned at its start (its token in `env`, named by `tokenEnv`: for the clone only, never kept), what
+ * it did kept for `keepDays` after it closes. `choice`: the model the tenant chose for this project and agent (2.16).
+ */
+export type RunnerAgentChatOptions = {
+    agent: string;
+    command?: string;
+    repository?: { url: string; ref?: string; tokenEnv?: string; username?: string };
+    env?: Record<string, string>;
+    secret?: string[];
+    keepDays?: number;
+    choice?: { project: string; agent: string };
+};
+/** Runner #22: a file written or changed in the work area of an agent chat (text only). */
+export type RunnerAgentChatFile = { path: string; status: 'new' | 'modified'; content: string };
+/** Runner #22: its files; `live`: read from its container now, else as they were when it closed; `cut`: some left out. */
+export type RunnerAgentChatFiles = { files: Array<{ path: string; status: 'new' | 'modified'; bytes: number }>; cut: boolean; live: boolean; at?: string };
 
 /** An error of the runner: its status and code (`no-credit`, `busy`…), and for `no-credit` until when. */
 export class RunnerError extends Error {
@@ -720,16 +744,25 @@ export class RunnerClient {
 
     // ── Chats ───────────────────────────────────────────────────────────────────────────────────────────────
     readonly chats = {
-        /** A chat (id: 8 hex characters, chosen by the client), with the tools the harness may call. */
-        start: (id: string, tools?: RunnerChatTool[]): Promise<{ id: string }> => this.request('POST', '/v1/chats', { id, ...(tools ? { tools } : {}) }),
+        /**
+         * A chat (id: 8 hex characters, chosen by the client), with the tools the harness may call; runner #22: or a chat
+         * of an agent (`resumed` when it was there already).
+         */
+        start: (id: string, tools?: RunnerChatTool[] | RunnerAgentChatOptions): Promise<{ id: string; resumed?: true }> =>
+            this.request('POST', '/v1/chats', { id, ...(Array.isArray(tools) ? { tools } : tools ?? {}) }),
         /** A message: its events as they come. Aborting the signal stops the harness. */
         /** With `tools` (2.1) the tools of the chat become these, for this message and the next ones; without, they stay. */
-        send: (id: string, message: { text: string; model: RunnerChatModel; attachments?: Array<{ name: string; mimeType: string; base64: string }>; tools?: RunnerChatTool[]; context?: RunnerLaunchContext; system?: string }, signal?: AbortSignal): AsyncIterable<RunnerChatEvent> =>
+        /** Runner #22: an agent chat takes `answers` (by the id of a `question` event) and needs no `model`. */
+        send: (id: string, message: { text: string; model?: RunnerChatModel; answers?: Record<string, string[][]>; attachments?: Array<{ name: string; mimeType: string; base64: string }>; tools?: RunnerChatTool[]; context?: RunnerLaunchContext; system?: string }, signal?: AbortSignal): AsyncIterable<RunnerChatEvent> =>
             this.stream(`/v1/chats/${encodeURIComponent(id)}/messages`, message, signal),
         answerCall: async (id: string, callId: string, answer: { result?: unknown; isError?: boolean }): Promise<boolean> =>
             (await this.request<{ answered: boolean }>('POST', `/v1/chats/${encodeURIComponent(id)}/calls/${encodeURIComponent(callId)}`, answer)).answered,
         stop: async (id: string): Promise<boolean> => (await this.request<{ stopped: boolean }>('POST', `/v1/chats/${encodeURIComponent(id)}/stop`)).stopped,
-        close: async (id: string): Promise<boolean> => (await this.request<{ closed: boolean }>('DELETE', `/v1/chats/${encodeURIComponent(id)}`)).closed,
+        /** Runner #22: `forget`: an agent chat closed for good, nothing of it kept. */
+        close: async (id: string, options: { forget?: boolean } = {}): Promise<boolean> => (await this.request<{ closed: boolean }>('DELETE', `/v1/chats/${encodeURIComponent(id)}${options.forget ? '?forget=true' : ''}`)).closed,
+        /** Runner #22: the files an agent chat wrote or changed. */
+        files: (id: string): Promise<RunnerAgentChatFiles> => this.request('GET', `/v1/chats/${encodeURIComponent(id)}/files`),
+        file: (id: string, path: string): Promise<RunnerAgentChatFile> => this.request('GET', `/v1/chats/${encodeURIComponent(id)}/files/${path.split('/').map(encodeURIComponent).join('/')}`),
     };
 
     private async *stream(path: string, body: unknown, signal?: AbortSignal): AsyncIterable<RunnerChatEvent> {
