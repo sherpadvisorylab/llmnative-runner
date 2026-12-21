@@ -9,7 +9,7 @@
 // `workflowId` and the rules of its process. Plain TypeScript run by Node 24, in a container of the runtime `node24`.
 import { Dispatcher, type Candidate } from './dispatcher.ts';
 import { createGitHub, type GitHubApi } from './github.ts';
-import { failuresInRow, interruptedClaim, type IssueComment } from './answers.ts';
+import { failuresInRow, interruptedClaim, leftInTurn, type IssueComment } from './answers.ts';
 import { actionOf, validSignature } from './webhook.ts';
 import { CONTRACTS, contractOf, readWorkflow, workOf, type Workflow } from './workflow.ts';
 
@@ -163,7 +163,7 @@ export type SelectedObject = {
  * of the dispatcher does on GitHub: the sources merged, the pull requests in conflict, the CI gate, the answers of a
  * person, the turns that stopped without ending.
  */
-export async function select(input: { event?: any; claimed?: string[] }, github: GitHubApi, config: GitHubIssuesConfig, now = Date.now()): Promise<{ objects: Array<Omit<SelectedObject, 'created'>>; repositories: { contract: string[] } }> {
+export async function select(input: { event?: any; claimed?: string[] }, github: GitHubApi, config: GitHubIssuesConfig, now = Date.now()): Promise<{ objects: Array<Omit<SelectedObject, 'created'>>; repositories: { contract: string[]; again?: string[] } }> {
     const rules = rulesOf(github, config, 0, stderr, Array.isArray(input.claimed) ? input.claimed.map(String) : []);
     const event = input.event ?? {};
     const found: SelectedObject[] = [];
@@ -243,7 +243,10 @@ export async function select(input: { event?: any; claimed?: string[] }, github:
         .filter((item, index) => found.findIndex((other) => other.key === item.key) === index)
         .sort((a, b) => b.priority - a.priority || a.created - b.created)
         .map(({ created: _created, ...item }) => item);
-    return { objects, repositories: { contract: [...contract].sort() } };
+    // Runner #20: an issue still at the CI gate: the runner looks at its repository again in a minute (a timer here is
+    // lost with the container of the event).
+    const again = [...rules.gatesWaiting].sort();
+    return { objects, repositories: { contract: [...contract].sort(), ...(again.length ? { again } : {}) } };
 }
 
 /** The object of an issue that gets a turn. */
@@ -372,7 +375,7 @@ export async function prepare(input: { object?: { key?: string; input?: Partial<
  * One that did not (the run failed, ran out of time, or ended leaving it where it was) gets what the dispatcher does:
  * a comment and another turn, past `failuresToBlock` in a row a person. The count is on the issue (its comments).
  */
-export async function apply(input: { object?: { key?: string; input?: Partial<TurnInput> }; run?: { status?: string; error?: string; output?: any; until?: string } }, github: GitHubApi, config: GitHubIssuesConfig): Promise<Record<string, unknown>> {
+export async function apply(input: { object?: { key?: string; input?: Partial<TurnInput> }; run?: { status?: string; error?: string; output?: any; until?: string; startedAt?: string } }, github: GitHubApi, config: GitHubIssuesConfig): Promise<Record<string, unknown>> {
     const given = input.object?.input ?? {};
     const repository = String(given.repository ?? '');
     const issue = Number(given.issue);
@@ -388,6 +391,8 @@ export async function apply(input: { object?: { key?: string; input?: Partial<Tu
     const last = Math.max(1, Math.ceil((typeof now.comments === 'number' ? now.comments : 0) / 100));
     for (const page of last > 1 ? [last - 1, last] : [last]) comments.push(...await github.request<IssueComment[]>('GET', `${base}/comments?per_page=100&page=${page}`).catch(() => [] as IssueComment[]));
     const run = input.run ?? {};
+    // Runner #20: it left the issue, and the CI gate already sent it back to it (a CI faster than the end of the turn).
+    if (leftInTurn(agent, comments, run.startedAt)) return { moved: true, back: true };
     // No model of the agent with credit (runner 2.11): no failure. It waits with its agent, back to the status it had.
     if (run.status === 'no-credit') return waitForCredit(github, repository, workflow, now, agent, comments, run.until);
     const count = failuresInRow(agent, comments);

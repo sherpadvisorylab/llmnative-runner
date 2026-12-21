@@ -9,7 +9,7 @@ const MARKER = /<!-- playbook (\{[^\n]*?\}) -->/;
 /** The moves the comments record: who works on the issue changes with each. A note of a person is not one. */
 const MOVES = ['leave', 'limit', 'handoff', 'claim', 'split', 'open', 'report', 'close', 'turn-failed', 'conflict', 'discard', 'interrupted', 'gate'];
 
-export type IssueComment = { body?: string | null; user?: { login?: string; type?: string } | null };
+export type IssueComment = { body?: string | null; user?: { login?: string; type?: string } | null; created_at?: string };
 
 const markerOf = (body: string | null | undefined): { event?: string; [key: string]: unknown } | null => {
     const data = MARKER.exec(body ?? '')?.[1];
@@ -47,6 +47,26 @@ export function failuresInRow(agent: string, comments: IssueComment[]): number {
         count += 1;
     }
     return count;
+}
+
+/** The moves with which an agent leaves an issue (to another agent, to a person, past a limit, split or closed). */
+const LEAVES = ['leave', 'limit', 'handoff', 'split', 'close', 'discard'];
+
+/**
+ * Runner #20: whether `agent` left the issue in its turn: a move of its own that leaves it, after its last claim (and,
+ * when the start of the run is known, written after it). Its labels may say `needs:<agent>` again already: the CI gate
+ * sent it back before the turn ended.
+ */
+export function leftInTurn(agent: string, comments: IssueComment[], startedAt?: string): boolean {
+    const since = startedAt ? Date.parse(startedAt) : Number.NaN;
+    const moves = comments.map((comment) => ({ marker: markerOf(comment.body), at: comment.created_at ? Date.parse(comment.created_at) : Number.NaN }))
+        .filter((item) => !!item.marker && MOVES.includes(String(item.marker.event)));
+    for (const { marker, at } of moves.reverse()) {
+        if (marker!.agent !== agent) continue;
+        if (marker!.event === 'claim') return false;
+        if (LEAVES.includes(String(marker!.event))) return Number.isNaN(since) || Number.isNaN(at) || at >= since;
+    }
+    return false;
 }
 
 /** Whether a new comment may be an answer: a person's plain comment, or a note of a person from the studio. */

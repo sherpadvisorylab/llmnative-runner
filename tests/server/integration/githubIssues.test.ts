@@ -77,7 +77,7 @@ const githubHooks = (calls: Array<{ hook: string; input: any; spec: ToolSpec }>,
     return { moved: true };
 };
 
-async function start(options: { hook?: Hook; dataDir?: string } = {}) {
+async function start(options: { hook?: Hook; dataDir?: string; gateAgainMs?: number } = {}) {
     const dataDir = options.dataDir ?? mkdtempSync(join(tmpdir(), 'runner-github-issues-'));
     const lines: Array<Record<string, unknown>> = [];
     const host: ChatHost = {
@@ -109,6 +109,7 @@ async function start(options: { hook?: Hook; dataDir?: string } = {}) {
         claude: (path) => new ClaudeAccounts(path, () => { throw new Error('no CLI'); }),
         workflowClock: false,
         notifyBackoffMs: [10, 10, 10],
+        ...(options.gateAgainMs ? { gateAgainMs: options.gateAgainMs } : {}),
     };
     const runtime = new Runtime(deps);
     runtimes.push(runtime);
@@ -132,7 +133,7 @@ async function start(options: { hook?: Hook; dataDir?: string } = {}) {
 }
 
 /** A runner with the app `playbook` paired, the tenants acme and other, a key of acme. */
-async function paired(options: { hook?: Hook } = {}) {
+async function paired(options: { hook?: Hook; gateAgainMs?: number } = {}) {
     const started = await start(options);
     const { runtime, call } = started;
     const admin = (runtime as any).adminToken as string;
@@ -274,6 +275,30 @@ describe('workflows github-issues (#14)', () => {
         expect(calls.filter((item) => item.hook === 'select').map((item) => item.input.event.payload.repository.full_name).sort()).toEqual(['acme/api', 'acme/app', 'acme/app', 'acme/app']);
         expect(most.get('acme/app')).toBe(1);
         expect(mostTogether).toBe(2);
+    });
+
+    it('runner #20: a repository with an issue at the CI gate looked at again by the runner, once at a time, until it moved', async () => {
+        const calls: Array<{ hook: string; input: any; spec: ToolSpec }> = [];
+        const base = githubHooks(calls);
+        let waiting = 2;
+        const hook: Hook = (name, input, spec) => {
+            if (name !== 'select') return base(name, input, spec);
+            calls.push({ hook: name, input, spec });
+            // Still at the gate the first two looks, then moved.
+            const again = waiting-- > 0 ? ['acme/app'] : [];
+            return { objects: [], repositories: { contract: [], ...(again.length ? { again } : {}) } };
+        };
+        const { runtime, call, acme, register, connect } = await paired({ hook, gateAgainMs: 30 });
+        await register('delivery', flow('delivery', 'delivery'));
+        await connect();
+        await call('PUT', '/v1/tenant/packages', { key: acme, body: { workflows: ['playbook/delivery'] } });
+        await runtime.workflows.launch('acme', 'playbook/delivery', 'manual', { repository: 'acme/app', issue: 7 });
+        const selects = () => calls.filter((item) => item.hook === 'select');
+        await until(() => selects().length, (count) => count === 3);
+        expect(selects().slice(1).map((item) => item.input.event)).toEqual([{ type: 'run', repository: 'acme/app' }, { type: 'run', repository: 'acme/app' }]);
+        await wait(120);
+        await runtime.workflows.idle();
+        expect(selects()).toHaveLength(3);
     });
 
     it('an issue gets its turn with the built-in agent; select is told the issues it has a turn on', async () => {

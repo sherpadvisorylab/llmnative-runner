@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { createHmac } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
-import { failuresInRow } from '../../../server/src/types/githubIssues/answers.ts';
+import { failuresInRow, leftInTurn } from '../../../server/src/types/githubIssues/answers.ts';
 import type { GitHubApi, TokenPermissions } from '../../../server/src/types/githubIssues/github.ts';
 import { GitHubError } from '../../../server/src/types/githubIssues/github.ts';
 import { AGENT, CLAIM_MINUTES, RUN_MINUTES, apply, choiceOf, ofPackage, prepare, resumeStale, ruleOf, select, verify, type GitHubIssuesConfig } from '../../../server/src/types/githubIssues/hooks.ts';
@@ -46,7 +46,7 @@ const GATED = {
     ci: { needs: 'ci', failed: 'ci-failed', timeoutMinutes: 30, routes: { 'developer-developed-reviewer': { from: 'developer', to: 'reviewer', status: 'developed' } } },
 };
 
-function fakeGitHub(options: { paused?: boolean; priority?: string; openPulls?: number[]; ci?: boolean; dirty?: boolean; workflow?: object | null; settling?: number } = {}) {
+function fakeGitHub(options: { paused?: boolean; priority?: string; openPulls?: number[]; ci?: boolean; dirty?: boolean; workflow?: object | null; settling?: number; ciPending?: boolean } = {}) {
     /** Runner #18: GitHub still working out whether the pull requests merge, for this many asks. */
     let settling = options.settling ?? 0;
     const asked = { pulls: 0 };
@@ -75,8 +75,9 @@ function fakeGitHub(options: { paused?: boolean; priority?: string; openPulls?: 
                 return [...issues.values()].filter((issue) => issue.state === 'open').map((issue) => ({ ...issue, comments: issue.comments.length, labels: issue.labels.map((name) => ({ name })) })) as T;
             }
             if (/\/dependencies\/blocked_by$/.test(path)) return [] as T;
-            if (path.startsWith('/repos/acme/app/actions/runs?')) return { workflow_runs: [] } as T;
-            if (path.startsWith('/repos/acme/app/actions/workflows')) return { total_count: 0 } as T;
+            // Runner #20: a CI still running on the commit of the leave.
+            if (path.startsWith('/repos/acme/app/actions/runs?')) return { workflow_runs: options.ciPending ? [{ id: 1, name: 'CI', status: 'in_progress', conclusion: null }] : [] } as T;
+            if (path.startsWith('/repos/acme/app/actions/workflows')) return { total_count: options.ciPending ? 1 : 0 } as T;
             if ((match = /^\/repos\/acme\/app\/issues\/(\d+)\/comments\?/.exec(path)) && method === 'GET') return issues.get(Number(match[1]))!.comments as T;
             if ((match = /^\/repos\/acme\/app\/issues\/(\d+)\/comments$/.exec(path)) && method === 'POST') {
                 issues.get(Number(match[1]))!.comments.push(bot((body as { body: string }).body, '2026-12-12T09:00:00Z'));
@@ -162,6 +163,18 @@ describe('select', () => {
         const { objects } = await select({ event: issueEvent(7) }, fake.github, config);
         expect(fake.issues.get(7)!.labels).toEqual(expect.arrayContaining(['needs:reviewer', 'status:developed']));
         expect(objects).toMatchObject([{ key: 'acme/app#7', state: 'reviewer', input: { agent: 'reviewer' } }]);
+    });
+
+    it('runner #20: an issue still at the CI gate: its repository said, for the runner to look again; none once it moved', async () => {
+        const fake = fakeGitHub({ ci: true, ciPending: true });
+        const leave = '<!-- playbook {"event":"leave","agent":"developer","route":"developer-developed-reviewer","to":"reviewer","status":"developed","gate":"ci","sha":"abc1234def"} -->\n**Developer** → **Reviewer**';
+        fake.add(7, ['needs:ci', 'status:developed'], [fake.bot(leave, new Date().toISOString())]);
+        const waiting = await select({ event: issueEvent(7) }, fake.github, config);
+        expect(waiting.objects).toEqual([]);
+        expect(waiting.repositories.again).toEqual(['acme/app']);
+        const done = fakeGitHub({ ci: true });
+        done.add(7, ['needs:ci', 'status:developed'], [done.bot(leave, new Date().toISOString())]);
+        expect((await select({ event: issueEvent(7) }, done.github, config)).repositories.again).toBeUndefined();
     });
 
     it('nothing for an issue with a person, nor in a paused repository', async () => {
@@ -360,6 +373,30 @@ describe('apply', () => {
         await apply({ object: { ...object, key: 'acme/app#8', input: { ...object.input, issue: 8 } }, run: { status: 'error', error: 'run-timeout' } }, late.github, config);
         expect(late.issues.get(8)!.labels).toEqual(['needs:human', 'status:interrupted']);
         expect(late.issues.get(8)!.comments.at(-1)!.body).toContain('"reason":"timeout"');
+    });
+
+    it('runner #20: a turn that left the issue is no failure, even when the CI gate already sent it back to its agent', async () => {
+        const marker = (data: object) => `<!-- playbook ${JSON.stringify(data)} -->\n…`;
+        const fake = fakeGitHub();
+        fake.add(7, ['needs:developer', 'status:ci-failed'], [
+            fake.bot(marker({ event: 'claim', agent: 'developer' }), '2026-12-12T08:00:00Z'),
+            fake.bot(marker({ event: 'leave', agent: 'developer', to: 'ci' }), '2026-12-12T08:05:00Z'),
+            fake.bot(marker({ event: 'gate', agent: 'dispatcher', result: 'failed', to: 'developer' }), '2026-12-12T08:05:10Z'),
+        ]);
+        expect(await apply({ object, run: { status: 'ok', startedAt: '2026-12-12T07:59:00Z' } }, fake.github, config)).toEqual({ moved: true, back: true });
+        expect(fake.issues.get(7)!.comments).toHaveLength(3);
+        // The leave of a turn before this run (this one did not even claim): a failure, as before.
+        expect(await apply({ object, run: { status: 'error', error: 'clone-failed', startedAt: '2026-12-12T08:10:00Z' } }, fake.github, config)).toEqual({ moved: false, failures: 1 });
+    });
+
+    it('runner #20: left in the turn: a move of its own that leaves the issue after its last claim', () => {
+        const marker = (data: object, at?: string) => ({ body: `<!-- playbook ${JSON.stringify(data)} -->\n…`, ...(at ? { created_at: at } : {}) });
+        expect(leftInTurn('developer', [marker({ event: 'claim', agent: 'developer' }), marker({ event: 'leave', agent: 'developer' }), marker({ event: 'gate', agent: 'dispatcher' })])).toBe(true);
+        expect(leftInTurn('developer', [marker({ event: 'leave', agent: 'developer' }), marker({ event: 'claim', agent: 'developer' })])).toBe(false);
+        expect(leftInTurn('developer', [marker({ event: 'claim', agent: 'developer' }), marker({ event: 'limit', agent: 'developer' })])).toBe(true);
+        expect(leftInTurn('developer', [marker({ event: 'claim', agent: 'developer' }), marker({ event: 'leave', agent: 'architect' })])).toBe(false);
+        expect(leftInTurn('developer', [marker({ event: 'claim', agent: 'developer' }), marker({ event: 'leave', agent: 'developer' }, '2026-12-12T08:00:00Z')], '2026-12-12T09:00:00Z')).toBe(false);
+        expect(leftInTurn('developer', [])).toBe(false);
     });
 
     it('failuresToBlock of the package: a person after the first failure when it says 1', async () => {

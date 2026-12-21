@@ -86,6 +86,8 @@ export function preparedOf(output: Record<string, unknown>): PreparedContainer |
     return { ...(repository ? { repository } : {}), env, secret: [...new Set(secret as string[])] };
 }
 /** The times a notification is tried again after it failed, ms (then it is given up: the app reads with `since`). */
+/** Runner #20: how long before a repository with an issue still at the CI gate is looked at again. */
+const GATE_AGAIN_MS = 60_000;
 const NOTIFY_BACKOFF_MS = [1000, 5000, 30_000, 120_000, 600_000];
 
 type Snapshot = PackageSnapshot & { manifest: WorkflowManifest };
@@ -121,6 +123,8 @@ type Step = {
     step: number;
     status: 'running' | 'awaiting-apply';
     notified?: string[];
+    /** Runner #20: when its run was asked (for `apply`: what the agent wrote on its object since). */
+    startedAt?: string;
 };
 
 type Claim = { runId?: string; until: number; group?: string };
@@ -204,6 +208,8 @@ export type WorkflowsDeps = {
     now?: () => number;
     fetch?: typeof fetch;
     notifyBackoffMs?: number[];
+    /** Runner #20: in place of a minute, the wait before a repository at the CI gate is looked at again (tests). */
+    gateAgainMs?: number;
     /** How long a minute of `rules.runMinutes` is, ms (the tests make it short). */
     minuteMs?: number;
 };
@@ -249,6 +255,8 @@ export class Workflows {
     /** The notifications of each app, one after the other: in their order, even when one is tried again. */
     private readonly outbox = new Map<string, Promise<void>>();
     /** Runner #18: the `select` of a workflow `github-issues`, one at a time per repository (see `lane`). */
+    /** Runner #20: the looks again at a repository with an issue at the CI gate, by tenant, workflow and repository. */
+    private readonly gatesAgain = new Map<string, ReturnType<typeof setTimeout>>();
     private readonly lanes = new Map<string, Promise<unknown>>();
     private timer?: ReturnType<typeof setInterval>;
     private unwatch?: () => void;
@@ -379,6 +387,8 @@ export class Workflows {
     stop() {
         this.unwatch?.();
         if (this.timer) clearInterval(this.timer);
+        for (const timer of this.gatesAgain.values()) clearTimeout(timer);
+        this.gatesAgain.clear();
     }
 
     /** Waits for the work started in the background (a webhook, a time) to be done: for the tests. */
@@ -816,6 +826,20 @@ export class Workflows {
         }
     }
 
+    /** Runner #20: a look at `repository` again after a while, once at a time; a workflow switched off meanwhile: none. */
+    private gateAgain(tenant: string, workflow: string, trigger: string, repository: string): void {
+        const key = `${tenant}|${workflow}|${repository}`;
+        if (this.gatesAgain.has(key)) return;
+        const timer = setTimeout(() => {
+            this.gatesAgain.delete(key);
+            this.launch(tenant, workflow, trigger, { type: 'run', repository }).catch((error) => {
+                this.deps.log('workflow ci gate not looked at again', { tenant, workflow, repository, error: error instanceof Error ? error.message : String(error) });
+            });
+        }, this.deps.gateAgainMs ?? GATE_AGAIN_MS);
+        timer.unref?.();
+        this.gatesAgain.set(key, timer);
+    }
+
     /** Waits for the launches before it in the lane; the function it gives lets the next one go (once). */
     private async enterLane(lane: string | undefined): Promise<() => void> {
         if (!lane) return () => undefined;
@@ -856,6 +880,11 @@ export class Workflows {
             // One event looks at one repository: what the schedule looks at is all of them.
             const next = trigger === GITHUB_ISSUES_WEBHOOK || (object(event) && typeof event.repository === 'string') ? [...new Set([...before, ...contract])].sort() : contract;
             if (JSON.stringify(next) !== JSON.stringify(before)) writeJsonFile(file, { repositories: next });
+        }
+        // Runner #20: the repositories with an issue still at the CI gate: looked at again in a minute, by the runner (the
+        // timer of the container of the hook is lost with it).
+        if (isGitHubIssues(manifest) && object(selected.output.repositories) && Array.isArray(selected.output.repositories.again)) {
+            for (const repository of selected.output.repositories.again.filter((item): item is string => typeof item === 'string' && /^[\w.-]+\/[\w.-]+$/.test(item)).slice(0, 100)) this.gateAgain(tenant, workflow, trigger, repository);
         }
         const done: WorkflowLaunch = { launched: [], skipped: [] };
         const given = Array.isArray(selected.output.objects) ? selected.output.objects : [];
@@ -1034,7 +1063,7 @@ export class Workflows {
             this.track(this.applyStep({ ...step, runId }, { runId, status: 'error', error: code }));
             return runId;
         }
-        writeJsonFile(this.stepFile(tenant, workflow, record.runId), { ...step, runId: record.runId });
+        writeJsonFile(this.stepFile(tenant, workflow, record.runId), { ...step, runId: record.runId, startedAt: record.createdAt });
         const claims = this.claims(tenant, workflow);
         claims[step.object.key] = { runId: record.runId, until: claims[step.object.key]?.until ?? this.now() + manifest.rules.claimMinutes * 60_000, ...(step.object.group ? { group: step.object.group } : {}) };
         this.saveClaims(tenant, workflow, claims);
@@ -1111,7 +1140,7 @@ export class Workflows {
             if (snapshot?.manifest.hooks.apply) {
                 const applied = await this.deps.runner.hook(tenant, snapshot, 'apply', {
                     hook: 'apply', trigger: step.trigger, event: step.event, object: step.object, agent: step.agent, ...(step.command ? { command: step.command } : {}), step: step.step,
-                    run: { runId: result.runId, status: result.status, ...(result.output !== undefined ? { output: result.output } : {}), ...(result.error ? { error: result.error } : {}), ...(result.writes ? { writes: result.writes } : {}), ...(result.until ? { until: result.until } : {}) },
+                    run: { runId: result.runId, status: result.status, ...(step.startedAt ? { startedAt: step.startedAt } : {}), ...(result.output !== undefined ? { output: result.output } : {}), ...(result.error ? { error: result.error } : {}), ...(result.writes ? { writes: result.writes } : {}), ...(result.until ? { until: result.until } : {}) },
                     ...(failed && snapshot.manifest.rules.onError ? { onError: snapshot.manifest.rules.onError } : {}),
                     ...(failed ? { failures } : {}),
                     state: this.state(tenant, workflow),
