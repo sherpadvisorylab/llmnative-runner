@@ -123,10 +123,24 @@ services:
       # Memory and cores of each container of a harness (e.g. 3g and 3); empty: no limit.
       AGENT_MEMORY: ${AGENT_MEMORY:-}
       AGENT_CPUS: ${AGENT_CPUS:-}
+      # 2.21: the backups of the services of the machine (a folder of the host) and how many are kept per service.
+      BACKUP_DIR: ${BACKUP_DIR:-/opt/llmnative-runner/backups}
+      BACKUP_KEEP: ${BACKUP_KEEP:-5}
     volumes:
       # The runner starts the containers of the harnesses next to itself.
       - /var/run/docker.sock:/var/run/docker.sock
       - runner-data:/data
+
+  # 2.21: a service of the machine is a container with its labels: the runner saves its data and reads its secret.
+  # memory:
+  #   image: supermemory/supermemory:0.0.9
+  #   restart: unless-stopped
+  #   labels:
+  #     - llmnative.service=memory
+  #     - llmnative.service.data=/data
+  #     - llmnative.service.secret=/data/api-key
+  #   volumes:
+  #     - memory-data:/data
 
   # TLS by itself for RUNNER_DOMAIN. Replies of chats are streams: flushed at once, and kept open (up to a day)
   # when Caddy reloads, so that a reply being written is not cut.
@@ -156,6 +170,7 @@ configs:
 volumes:
   runner-data:
   caddy-data:
+  # memory-data:
 COMPOSE
 # The .env: what was there kept (limits set by hand), the version and domain of now.
 touch "$DIR/.env"

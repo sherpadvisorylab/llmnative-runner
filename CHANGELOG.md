@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [Unreleased]
+
+### Added
+- The services of the machine (runner #25): a container on the Docker of the runner labelled `llmnative.service=<name>`,
+  with the mount of its data (`llmnative.service.data`), a secret file in it (`llmnative.service.secret`) and the apps
+  that may use it (`llmnative.service.apps`). `GET /v1/platform/services` lists them, `POST …/<name>/backup` stops one
+  and saves its data in `BACKUP_DIR` (the last `BACKUP_KEEP` kept, `restart` to start it again), `POST
+  …/<name>/secret/reveal` reads its secret (never logged). `/v1/platform/status` says them. Client:
+  `platform.services`, `platform.backupService`, `platform.revealServiceSecret`.
+
 ## [2.20.0] - 2026-12-21
 
 ### Added

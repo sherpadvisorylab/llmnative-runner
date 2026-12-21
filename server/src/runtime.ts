@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { dirname, join } from 'node:path';
 import { AccountsRegistry } from './accounts.ts';
 import { AgentChats } from './agentChats.ts';
+import { MachineServices, type DockerRun } from './services.ts';
 import { DefaultsRegistry } from './defaults.ts';
 import { ModelChoices } from './choices.ts';
 import type { Updater } from './update.ts';
@@ -40,6 +41,8 @@ export type RuntimeDeps = {
     toolsBase?: string;
     /** 2.5: the update of the runner by itself; none: updates by hand only. */
     updater?: Updater;
+    /** Runner #25: Docker for the services of the machine; none: no services. */
+    docker?: DockerRun;
     /** 2.7: the containers of the tools of the packages; none: tools do not run (agents "model" do). */
     tools?: ToolHost;
     /** 2.9: the clock of the schedules of the workflows (off in the tests, which call `tick`). */
@@ -85,6 +88,8 @@ export class Runtime {
     readonly workflows: Workflows;
     /** Runner #22: the chats of the agents of the tenants, and what is kept of them. */
     readonly agentChats: AgentChats;
+    /** Runner #25: the services of the machine (a memory next to the runner); none without Docker. */
+    readonly services?: MachineServices;
     readonly deps: RuntimeDeps;
     /** 2.14: MAX_RUNS, AGENT_MEMORY, AGENT_CPUS as the platform set them (the environment under them). */
     readonly limits: PlatformLimits;
@@ -127,6 +132,12 @@ export class Runtime {
             workspaceTtlHours: deps.config.workspaceTtlHours,
             ...(deps.now ? { now: deps.now } : {}),
         });
+        if (deps.docker) {
+            this.services = new MachineServices({
+                docker: deps.docker, backupDir: deps.config.backupDir, keep: deps.config.backupKeep, image: deps.config.serviceImage, log: deps.log,
+                ...(deps.now ? { now: deps.now } : {}),
+            });
+        }
         this.agentChats = new AgentChats({
             dataDir: dir,
             runner: this.runs,

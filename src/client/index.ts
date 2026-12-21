@@ -77,6 +77,8 @@ export type RunnerStatus = {
     /** 2.13: `runs`, the agents of the runs at work; `maxRuns`, MAX_RUNS when set. */
     load: { chats: number; answering: number; completions: number; maxChats: number; runs?: number; maxRuns?: number };
     machine: { totalBytes: number; availableBytes: number; cpus: number };
+    /** Runner #25: the services of the machine the key sees. */
+    services?: Array<{ name: string; state: string }>;
     /** 2.14: the limits of the machine in force. */
     limits?: RunnerLimits;
     tenants: RunnerTenant[];
@@ -307,6 +309,11 @@ export type RunnerAgentChatFile = { path: string; status: 'new' | 'modified'; co
 /** Runner #22: its files; `live`: read from its container now, else as they were when it closed; `cut`: some left out. */
 export type RunnerAgentChatFiles = { files: Array<{ path: string; status: 'new' | 'modified'; bytes: number }>; cut: boolean; live: boolean; at?: string };
 
+/** Runner #25: a backup of a service of the machine, a file of the host. */
+export type RunnerServiceBackup = { file: string; bytes: number; at: string };
+/** Runner #25: a service of the machine as its labels declare it; `problems`: labels that could not be used. */
+export type RunnerService = { name: string; image: string; state: string; startedAt?: string; data: boolean; secret: boolean; problems?: string[]; backups: RunnerServiceBackup[] };
+
 /** An error of the runner: its status and code (`no-credit`, `busy`…), and for `no-credit` until when. */
 export class RunnerError extends Error {
     readonly status: number;
@@ -488,6 +495,13 @@ export class RunnerClient {
             this.request('POST', `/v1/platform/tenants/${encodeURIComponent(tenant)}/keys`, input),
         revokeKey: async (tenant: string, id: string): Promise<boolean> => (await this.request<{ removed: boolean }>('DELETE', `/v1/platform/tenants/${encodeURIComponent(tenant)}/keys/${encodeURIComponent(id)}`)).removed,
         platformKeys: async (): Promise<RunnerKey[]> => (await this.request<{ keys: RunnerKey[] }>('GET', '/v1/platform/keys')).keys,
+        /** Runner #25: the services of the machine (containers labelled llmnative.service) the key sees, with their backups. */
+        services: async (): Promise<RunnerService[]> => (await this.request<{ services: RunnerService[] }>('GET', '/v1/platform/services')).services,
+        /** Runner #25: stops a service and saves its data in BACKUP_DIR (minutes for a large one); `restart` starts it again after. */
+        backupService: (name: string, options: { restart?: boolean } = {}): Promise<RunnerServiceBackup & { restarted: boolean }> =>
+            this.request('POST', `/v1/platform/services/${encodeURIComponent(name)}/backup`, options),
+        /** Runner #25: the secret a service declares (the API key of a memory): keep it in the backend, never in a log. */
+        revealServiceSecret: async (name: string): Promise<string> => (await this.request<{ value: string }>('POST', `/v1/platform/services/${encodeURIComponent(name)}/secret/reveal`)).value,
         revokePlatformKey: async (id: string): Promise<boolean> => (await this.request<{ removed: boolean }>('DELETE', `/v1/platform/keys/${encodeURIComponent(id)}`)).removed,
     };
 

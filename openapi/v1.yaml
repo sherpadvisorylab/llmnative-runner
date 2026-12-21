@@ -156,6 +156,21 @@ paths:
       summary: (platform) 2.14 Sets the limits of the machine for the next agents, without restart; null goes back to the environment, a field left out stays
       requestBody: { content: { application/json: { schema: { type: object, additionalProperties: false, properties: { maxRuns: { type: [integer, 'null'], minimum: 1, maximum: 1000 }, agentMemory: { type: [string, 'null'], pattern: '^[1-9][0-9]{0,5}[mMgG]$' }, agentCpus: { type: [number, 'null'], minimum: 0.5, maximum: 64, multipleOf: 0.5 } } } } } }
       responses: { '200': { description: 'the limits as GET' }, '400': { description: 'invalid { problems }' }, '403': { description: a project key } }
+  /v1/platform/services:
+    get:
+      summary: "(platform; runner #25) The services of the machine the key sees: containers labelled llmnative.service=<name>, with llmnative.service.data (the mount of their data), llmnative.service.secret (a file in it), llmnative.service.apps (the apps that see it; none: every platform key). problems: labels that could not be used (ambiguous: two with one name)"
+      responses: { '200': { description: '{ services: [{ name, image, state, startedAt?, data, secret, problems?, backups: [{ file, bytes, at }] }] }' }, '403': { description: a project key }, '409': { description: no-docker } }
+  /v1/platform/services/{name}/backup:
+    post:
+      summary: "(platform; runner #25) Stops the service and saves the volume of its data in BACKUP_DIR/<name>-<YYYY-MM-DD-HHMM>.tgz (a throwaway container, the volume read-only); restart starts it again after, even on a failure; past BACKUP_KEEP the oldest go. Answers when done"
+      parameters: [{ name: name, in: path, required: true, schema: { type: string } }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { restart: { type: boolean, default: false } } } } } }
+      responses: { '200': { description: '{ file, bytes, at, restarted }' }, '404': { description: no-service }, '409': { description: 'no-data, ambiguous, backup-running' }, '502': { description: backup-failed } }
+  /v1/platform/services/{name}/secret/reveal:
+    post:
+      summary: "(platform; runner #25) The secret file the service declares (one printable line, 16-4096 characters), read by a throwaway container while it runs; never logged"
+      parameters: [{ name: name, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: '{ value }' }, '404': { description: 'no-service, no-secret' } }
   /v1/platform/tenants:
     get:
       summary: (platform) The tenants
