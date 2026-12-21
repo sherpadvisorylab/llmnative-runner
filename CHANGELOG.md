@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.19.3] - 2026-12-21
+
+### Fixed
+- A turn whose agent left the issue was written as failed (`turn-failed`, counted towards `failuresToBlock`) when the
+  CI gate had already sent it back to the same agent before the turn ended, with a CI faster than the end of a turn
+  (runner #20, found with a real CI). `apply` now sees the leave of the agent after its last claim, written after the
+  start of the run, as a move even when the labels say its agent again.
+- An issue still at the CI gate was looked at again a minute later only by the dispatcher of before: for a workflow
+  package the timer was lost with the container of the hook, so without the event `workflow_run` the issue waited for
+  the reconciliation (up to ten minutes). `select` now says the repositories with an issue still at the gate
+  (`repositories.again`) and the runner looks at each again after a minute, once at a time, until it moved.
+
 ## [2.19.2] - 2026-12-20
 
 ### Fixed

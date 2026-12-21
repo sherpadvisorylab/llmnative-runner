@@ -78,6 +78,12 @@ events a moment apart (the two labels of a leave) never move the same issue twic
 the schedule, go side by side. A pull request GitHub is still working out (a push a moment ago) is asked again in the
 same look, three times three seconds apart, before its conflicts wait for the next reconciliation.
 
+An issue still at the CI gate after a look (its CI still running) makes `select` say its repository in
+`repositories.again`: the runner looks at that repository again after a minute, once at a time, until no issue waits
+there (runner #20), also when the GitHub App is not subscribed to `workflow_run`. A turn whose agent left the issue in
+it is not a failure even when the gate already sent the issue back to the same agent before the turn ended: `apply`
+reads the leave in the comments, after the agent's last claim and the start of the run.
+
 ## The repository
 
 What the studio writes in a repository, and the engine reads.

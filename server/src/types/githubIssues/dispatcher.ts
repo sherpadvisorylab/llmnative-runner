@@ -139,6 +139,8 @@ export class Dispatcher {
     /** The repositories whose pull requests are looked at again shortly (GitHub was still working out whether they merge). */
     private readonly conflictsAgain = new Set<string>();
     private readonly gatesAgain = new Set<string>();
+    /** Runner #20: the repositories with an issue still waiting at the CI gate after the last look (for the runner). */
+    readonly gatesWaiting = new Set<string>();
     /** The accounts of providers out of credit (`provider#account`), until when they are skipped (ms). */
     private readonly exhausted = new Map<string, number>();
     /** The issues waiting with their agent for an account with credit, until when (ms): they run again by themselves then. */
@@ -866,6 +868,8 @@ ${body}`,
                 this.log('could not look at the CI of an item', { issue: key, error: (error as Error).message });
             }
         }
+        if (pending) this.gatesWaiting.add(repository);
+        else this.gatesWaiting.delete(repository);
         if (pending && !this.gatesAgain.has(repository)) {
             this.gatesAgain.add(repository);
             setTimeout(() => {

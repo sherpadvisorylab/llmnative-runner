@@ -48,6 +48,8 @@ export type RuntimeDeps = {
     notifyBackoffMs?: number[];
     /** 2.10: how long a minute of `rules.runMinutes` is, ms (short in the tests). */
     workflowMinuteMs?: number;
+    /** Runner #20: the wait before a repository at the CI gate is looked at again, ms (short in the tests). */
+    gateAgainMs?: number;
     now?: () => number;
 };
 
@@ -137,6 +139,7 @@ export class Runtime {
             ...(deps.fetch ? { fetch: deps.fetch } : {}),
             ...(deps.notifyBackoffMs ? { notifyBackoffMs: deps.notifyBackoffMs } : {}),
             ...(deps.workflowMinuteMs ? { minuteMs: deps.workflowMinuteMs } : {}),
+            ...(deps.gateAgainMs ? { gateAgainMs: deps.gateAgainMs } : {}),
             ...(deps.now ? { now: deps.now } : {}),
         });
         // Runner #14: the GitHub App and the memory a tenant gave the package `playbook` become its connections, once.
