@@ -2,6 +2,7 @@
 
 | Versione | Stato | Note |
 |---|---|---|
+| 2.22.0 | ✅ pubblicata | Issue #30: gli strumenti di una chat d'agente ricevono `RUNNER_CONTEXT` (il `context` dell'app all'avvio, poi `app`, `project`, `chat` e `agent` della chat, che vincono; mai nel log). Prerequisito di Playbook #88. |
 | 2.21.1 | ✅ pubblicata | Una chat d'agente apre anche un agente `chat: false` (Agentico CR-084: i kit delle sessioni di Playbook); tolto `not-for-chats` della 2.20.0. |
 | 2.21.0 | ✅ pubblicata | Issue #25: i servizi della macchina: container con `llmnative.service=<nome>`, salvataggio del volume dei dati in `BACKUP_DIR` (`BACKUP_KEEP`), lettura di un segreto dichiarato, filtro per app (`llmnative.service.apps`). Da provare su un runner vero: salvataggio e chiave di supermemory sulla macchina di codemegreen. |
 | 2.20.0 | ✅ pubblicata | Issue #22: le chat d'agente: un agente di un pacchetto, un repository clonato (token solo per il clone), l'area di lavoro e la conversazione tenute alla chiusura per `keepDays` e ridate al messaggio dopo, le domande con scelte (`question`), i file letti (`/files`); Python 3 e `uv` nell'immagine. Da provare su un runner vero: clone, ripresa con `--continue` dopo la chiusura, `uv run` di una skill. |
