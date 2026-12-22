@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [Unreleased]
+
+### Added
+- The tools of an agent chat know their chat (runner #30): every call gets `RUNNER_CONTEXT`, with the `context` the
+  app gave at its start (`POST /v1/chats` with `agent`, the limits of `/v1/complete`, kept with the chat: never a
+  secret; invalid → 400), then `app` and `project` of its label, `chat` and `agent`, which win: neither the app nor the
+  agent can name another project. Never in the log. A tool can so read only what belongs to the project of the chat
+  (Playbook #88: the memories of the project). Client: `RunnerAgentChatOptions.context`.
+
 ## [2.21.1] - 2026-12-22
 
 ### Changed

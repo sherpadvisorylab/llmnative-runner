@@ -486,8 +486,9 @@ export class PackageRunner {
     }
 
     /** A tool of the agent of a chat, called by its harness: run as a tool of R1, waiting for room among those of its tenant. */
-    chatTool(tool: AgentChatTool, input: Record<string, unknown>, scope: RunScope): Promise<{ status: 'ok' | 'error'; output?: unknown; error?: string; problems?: string[] }> {
-        return this.toolForAgent(tool, input, scope, { kind: 'tool', name: tool.fullName, input });
+    chatTool(tool: AgentChatTool, input: Record<string, unknown>, scope: RunScope, context?: LaunchContext): Promise<{ status: 'ok' | 'error'; output?: unknown; error?: string; problems?: string[] }> {
+        // Runner #30: the context of its chat in RUNNER_CONTEXT, as a run with `context`.
+        return this.toolForAgent(tool, input, scope, { kind: 'tool', name: tool.fullName, input, ...(context ? { context } : {}) });
     }
 
     private commandOf(manifest: AgentManifest, request: RunRequest) {

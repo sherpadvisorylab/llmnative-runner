@@ -111,6 +111,11 @@ wrote or changed, while it is open and after. When it closes (by the client, idl
 area and its conversation are kept for `keepDays` (7 by default): the next message opens it again where it was.
 `close(id, { forget: true })` takes it away.
 
+Its tools know which chat they work for (runner #30): each call gets `RUNNER_CONTEXT` with the `context` given at its
+start (`chats.start(id, { agent, context })`), then the app and the project of the chat (`X-Runner-App`,
+`X-Runner-Project` at its start), its id (`chat`) and its agent (`agent`). These last win: neither the app's context
+nor the agent can say another project. The context never goes to the log.
+
 ### Workflows (2.9)
 
 A **workflow** is work in the background that starts by itself: a package (`kind: "workflow"`) with its triggers

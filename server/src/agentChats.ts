@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { CHAT_ID, CHAT_WORK_DIR, ChatError, type ChatEvent, type ChatFile, type ChatHost, type ChatModel, type ChatQuestion, type ChatTool, type ServerChats } from './chats.ts';
+import { contextOf, type LaunchContext } from './launch.ts';
 import { PackageError } from './packages.ts';
 import { type AgentForChat, type PackageRunner, type RunModel, type RunScope } from './run.ts';
 import { writeTar } from './tar.ts';
@@ -129,6 +130,8 @@ type AgentChatRecord = {
     label: { app?: string; project?: string };
     /** The model chosen for it by the tenant, by project and agent (2.16). */
     choice?: { project: string; agent: string };
+    /** Runner #30: the context the app gave at its start, for its tools (never in the log). */
+    context?: LaunchContext;
     repository?: { url: string; ref?: string };
     /** The variables of every message (not those of the clone only). */
     env: Record<string, string>;
@@ -151,6 +154,20 @@ export type AgentChatDeps = {
     log: (line: string, details?: Record<string, unknown>) => void;
     now?: () => number;
 };
+
+/**
+ * Runner #30: what a tool of an agent chat gets in RUNNER_CONTEXT: the context the app gave at its start, then the chat
+ * as the runner has it (its app and project, its id, its agent), which the app cannot change and the agent never gives.
+ */
+export function toolContextOf(record: Pick<AgentChatRecord, 'id' | 'agent' | 'label' | 'context'>): LaunchContext {
+    return {
+        ...(record.context ?? {}),
+        ...(record.label.app ? { app: record.label.app } : {}),
+        ...(record.label.project ? { project: record.label.project } : {}),
+        chat: record.id,
+        agent: record.agent,
+    };
+}
 
 /** The questions of an agent as it gave them, checked; null when they are not questions. */
 export function questionsOf(value: unknown): ChatQuestion[] | null {
@@ -254,12 +271,15 @@ export class AgentChats {
         if (!Number.isInteger(keepDays) || keepDays < 1 || keepDays > KEEP_DAYS_MAX) throw new ChatError('invalid', 400);
         const choice = body.choice as { project?: unknown; agent?: unknown } | undefined;
         if (choice !== undefined && (typeof choice?.project !== 'string' || typeof choice.agent !== 'string' || !choice.project || !choice.agent)) throw new ChatError('invalid', 400);
+        const context = contextOf(body.context);
+        if (context === null) throw new ChatError('invalid', 400);
         // The token of the clone is for the clone only, whether its client marked it secret or not.
         const secret = new Set([...prepared.secret, ...(prepared.repository?.tokenEnv ? [prepared.repository.tokenEnv] : [])]);
         const at = new Date(this.now()).toISOString();
         const record: AgentChatRecord = {
             id, agent: agent.name, command: agent.command, label: scope.who.label ?? {},
             ...(choice ? { choice: { project: String(choice.project).slice(0, 200), agent: String(choice.agent).slice(0, 200) } } : {}),
+            ...(context && Object.keys(context).length ? { context } : {}),
             ...(prepared.repository ? { repository: { url: prepared.repository.url, ...(prepared.repository.ref ? { ref: prepared.repository.ref } : {}) } } : {}),
             env: Object.fromEntries(Object.entries(prepared.env).filter(([name]) => !secret.has(name))),
             keepDays, createdAt: at, lastActive: at, messages: 0,
@@ -396,7 +416,7 @@ export class AgentChats {
         if (!tool) return answer({ result: `No tool ${event.name}.`, isError: true });
         if (tool.manifest.effect === 'write') return answer({ result: 'A tool that changes something outside runs in a run, not in a chat.', isError: true });
         emit({ type: 'step', id: event.id, label: tool.fullName, status: 'running' });
-        const ran = await this.deps.runner.chatTool(tool, event.input, scope);
+        const ran = await this.deps.runner.chatTool(tool, event.input, scope, toolContextOf(record));
         emit({ type: 'step', id: event.id, label: '', status: 'done' });
         answer(ran.status === 'ok' ? { result: ran.output } : { result: `The tool failed: ${ran.error}${ran.problems?.length ? ` (${ran.problems.join('; ')})` : ''}`, isError: true });
     }

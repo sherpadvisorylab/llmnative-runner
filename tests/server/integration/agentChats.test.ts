@@ -63,7 +63,8 @@ async function start(harness: Harness = async () => 'Done.') {
         async copyIn(container, dir, tar) { copiedIn.push({ container, dir, tar }); },
         async copyOut(container, dir) { copiedOut.push({ container, dir }); return Buffer.from(`${dir} of ${container}`); },
     };
-    const tools: ToolHost = { async run() { return { code: 0, stdout: JSON.stringify({ paths: ['/a', '/b'] }), timedOut: false }; } };
+    const toolEnvs: Array<Record<string, string>> = [];
+    const tools: ToolHost = { async run(spec) { toolEnvs.push(spec.env); return { code: 0, stdout: JSON.stringify({ paths: ['/a', '/b'] }), timedOut: false }; } };
     const deps: RuntimeDeps = {
         config: readConfig({ DATA_DIR: dataDir, RUNNER_VERSION: '2.20.0', CONSOLE_DIR: '' }),
         host,
@@ -100,7 +101,7 @@ async function start(harness: Harness = async () => 'Done.') {
         return sent.text.split('\n').filter(Boolean).map((line) => JSON.parse(line)) as Array<Record<string, any>>;
     };
     const setFiles = (next: typeof files) => { files = next; };
-    return { runtime, call, key, register, message, lines, execs, written, copiedIn, copiedOut, removed, dataDir, setFiles };
+    return { runtime, call, key, register, message, lines, execs, written, copiedIn, copiedOut, removed, dataDir, setFiles, toolEnvs };
 }
 
 const object = (properties: Record<string, unknown>, required: string[] = []) => ({ type: 'object', properties, required });
@@ -203,6 +204,29 @@ describe('the chats of an agent', () => {
         const events = await given.message('a1b2c3d4', { text: 'Read it.' });
         expect(events.find((event) => event.type === 'text')?.text).toBe('cms__read_sitemap,cms__publish,question | {"paths":["/a","/b"]} | refused');
         expect(events.filter((event) => event.type === 'step').map((event) => event.status)).toEqual(['running', 'done']);
+    });
+
+    it('#30: its tools get the context of the chat: the app gave some, its app, project, chat and agent win', async () => {
+        const given = await start(async ({ call }) => {
+            await call('cms__read_sitemap', { url: 'https://example.com' });
+            return 'Read.';
+        });
+        await ready(given, ['read_sitemap']);
+        const headers = { 'x-runner-app': 'playbook', 'x-runner-project': 'acme/site' };
+        const context = { session: 'design-1', project: 'acme/other', chat: 'zzz', marker: 'only-for-the-tool' };
+        expect((await given.call('POST', '/v1/chats', { key: given.key, headers, body: { id: 'c1d2e3f4', agent: 'cms/designer', context } })).status).toBe(201);
+        await given.message('c1d2e3f4', { text: 'Read it.' });
+        expect(given.toolEnvs).toHaveLength(1);
+        expect(JSON.parse(given.toolEnvs[0]!.RUNNER_CONTEXT!)).toEqual({ session: 'design-1', marker: 'only-for-the-tool', app: 'playbook', project: 'acme/site', chat: 'c1d2e3f4', agent: 'cms/designer' });
+        expect(JSON.stringify(given.lines)).not.toContain('only-for-the-tool');
+        expect(JSON.stringify(given.lines)).not.toContain('design-1');
+        // A chat without context: still its chat and agent; one given wrong is refused.
+        expect((await given.call('POST', '/v1/chats', { key: given.key, body: { id: 'd1e2f3a4', agent: 'cms/designer' } })).status).toBe(201);
+        await given.message('d1e2f3a4', { text: 'Read it.' });
+        expect(JSON.parse(given.toolEnvs[1]!.RUNNER_CONTEXT!)).toEqual({ chat: 'd1e2f3a4', agent: 'cms/designer' });
+        for (const wrong of [{ nested: { a: 1 } }, { long: 'x'.repeat(201) }, Object.fromEntries(Array.from({ length: 13 }, (_, i) => [`k${i}`, i])), 'text']) {
+            expect((await given.call('POST', '/v1/chats', { key: given.key, body: { id: 'e1f2a3b4', agent: 'cms/designer', context: wrong } })).status).toBe(400);
+        }
     });
 
     it('its files, while open and once closed; closing keeps it, its next message gives it back; forget takes it away', async () => {

@@ -303,6 +303,8 @@ export type RunnerAgentChatOptions = {
     secret?: string[];
     keepDays?: number;
     choice?: { project: string; agent: string };
+    /** Runner #30: given to its tools in RUNNER_CONTEXT, with its app, project, chat and agent (which win); never in the log. */
+    context?: RunnerLaunchContext;
 };
 /** Runner #22: a file written or changed in the work area of an agent chat (text only). */
 export type RunnerAgentChatFile = { path: string; status: 'new' | 'modified'; content: string };
