@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -25,7 +26,7 @@ type Call = (name: string, input: unknown) => Promise<{ result?: unknown; isErro
 type Harness = (turn: { prompt: string; system: string; call: Call; tools: string[]; script: string }) => Promise<string>;
 type Exec = { container: string; script: string; env: Record<string, string> };
 
-async function start(harness: Harness = async () => 'Done.') {
+async function start(harness: Harness = async () => 'Done.', extra: Partial<RuntimeDeps> = {}) {
     const dataDir = mkdtempSync(join(tmpdir(), 'runner-agent-chats-'));
     const lines: Array<Record<string, unknown>> = [];
     const written = new Map<string, Buffer>();
@@ -71,6 +72,7 @@ async function start(harness: Harness = async () => 'Done.') {
         tools,
         log: (msg, details) => lines.push({ msg, ...details }),
         claude: (path) => new ClaudeAccounts(path, () => { throw new Error('no CLI'); }),
+        ...extra,
     };
     const runtime = new Runtime(deps);
     const server = createRunnerServer(runtime);
@@ -115,7 +117,7 @@ const designer = (tools: string[] = [], extra: Record<string, unknown> = {}) => 
     file('prompts/design.md', 'Design the workflow with the person.'),
     file('skills/workflow/SKILL.md', '# Writing a workflow'),
 ];
-const writeTool = () => toolFiles('publish', '1.0.0', { effect: 'write', inputSchema: object({}), outputSchema: object({ url: { type: 'string' } }, ['url']) });
+const writeTool = (extra: Record<string, unknown> = {}) => toolFiles('publish', '1.0.0', { effect: 'write', inputSchema: object({ title: { type: 'string' } }), outputSchema: object({ url: { type: 'string' } }), ...extra });
 const REPOSITORY = { url: 'https://github.com/acme/site.git', ref: 'main', tokenEnv: 'GH_TOKEN' };
 
 async function ready(given: Awaited<ReturnType<typeof start>>, tools: string[] = [], extra: Record<string, unknown> = {}) {
@@ -193,7 +195,7 @@ describe('the chats of an agent', () => {
         expect(dropped.find((event) => event.type === 'text')?.text).toContain('did not answer your questions');
     });
 
-    it('uses the tools of its agent that read; one that writes is refused', async () => {
+    it('uses the tools of its agent that read and, #36, those that write: each gets who wrote the message', async () => {
         const given = await start(async ({ call, tools }) => {
             const read = await call('cms__read_sitemap', { url: 'https://example.com' });
             const wrote = await call('cms__publish', {});
@@ -201,9 +203,150 @@ describe('the chats of an agent', () => {
         });
         await ready(given, ['read_sitemap', 'publish']);
         await given.call('POST', '/v1/chats', { key: given.key, body: { id: 'a1b2c3d4', agent: 'cms/designer' } });
-        const events = await given.message('a1b2c3d4', { text: 'Read it.' });
-        expect(events.find((event) => event.type === 'text')?.text).toBe('cms__read_sitemap,cms__publish,question | {"paths":["/a","/b"]} | refused');
-        expect(events.filter((event) => event.type === 'step').map((event) => event.status)).toEqual(['running', 'done']);
+        const events = await given.message('a1b2c3d4', { text: 'Read it.', by: { id: 'u-7', name: 'Ada' } });
+        expect(events.find((event) => event.type === 'text')?.text).toBe('cms__read_sitemap,cms__publish,question | {"paths":["/a","/b"]} | published');
+        expect(events.filter((event) => event.type === 'step').map((event) => event.status)).toEqual(['running', 'done', 'running', 'done']);
+        expect(events.some((event) => event.type === 'approval' || event.type === 'tool-result')).toBe(false);
+        expect(given.toolEnvs.map((env) => JSON.parse(env.RUNNER_CONTEXT!))).toEqual([
+            expect.objectContaining({ user: 'u-7', userName: 'Ada' }), expect.objectContaining({ user: 'u-7', userName: 'Ada' }),
+        ]);
+        expect(given.lines.find((line) => line.msg === 'agent chat tool wrote')).toMatchObject({ tool: 'cms/publish', status: 'ok' });
+        // Who wrote it must be a person as the app names them.
+        const wrong = await given.call('POST', '/v1/chats/a1b2c3d4/messages', { key: given.key, body: { text: 'Again.', by: { name: 'Ada' } } });
+        expect(wrong.text).toContain('invalid');
+    });
+
+    describe('#36: a tool that writes with the approval of a person', () => {
+        const publish = async (extra: Partial<RuntimeDeps> = {}, tool: Record<string, unknown> = { approval: 'person' }) => {
+            const given = await start(async ({ call }) => {
+                const wrote = await call('cms__publish', { title: 'Hello' });
+                return wrote.isError ? `refused: ${String(wrote.result)}` : `published ${JSON.stringify(wrote.result)}`;
+            }, extra);
+            await given.register('tool', 'publish', writeTool(tool));
+            expect((await given.register('agent', 'designer', designer(['publish']))).status).toBe(201);
+            await given.call('PUT', '/v1/tenant/packages', { key: given.key, body: { agents: ['cms/designer'], tools: ['cms/publish'] } });
+            await given.call('POST', '/v1/chats', { key: given.key, body: { id: 'b1b2c3d4', agent: 'cms/designer' } });
+            return given;
+        };
+        /** The chat as its app sees it again, once its call waits for the person. */
+        const waiting = async (given: Awaited<ReturnType<typeof start>>) => {
+            for (let tries = 0; tries < 200; tries += 1) {
+                const view = await given.call('GET', '/v1/chats/b1b2c3d4', { key: given.key });
+                if (view.json.approval) return view.json;
+                await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+            throw new Error('no approval');
+        };
+
+        it('waits for the person, who sees it again in the chat, and runs it as approved, with the input they gave', async () => {
+            const given = await publish();
+            const replying = given.message('b1b2c3d4', { text: 'Publish it.', by: { id: 'u-1', name: 'Bo' } });
+            const view = await waiting(given);
+            expect(view).toMatchObject({ id: 'b1b2c3d4', agent: 'cms/designer', open: true, busy: true, approval: { tool: 'cms/publish', input: { title: 'Hello' } } });
+            expect(given.toolEnvs).toHaveLength(0);
+            const answered = await given.call('POST', `/v1/chats/b1b2c3d4/approvals/${view.approval.id}`, { key: given.key, body: { approved: true, by: { id: 'u-2', name: 'Cy' }, input: { title: 'Hello, world' } } });
+            expect(answered.json).toEqual({ answered: true });
+            const events = await replying;
+            expect(events.find((event) => event.type === 'approval')).toMatchObject({ id: view.approval.id, tool: 'cms/publish', input: { title: 'Hello' }, until: expect.any(String) });
+            expect(events.find((event) => event.type === 'approval-decided')).toEqual({ type: 'approval-decided', id: view.approval.id, approved: true, by: { id: 'u-2', name: 'Cy' } });
+            expect(events.find((event) => event.type === 'text')?.text).toBe('published {"paths":["/a","/b"]}');
+            expect(JSON.parse(given.toolEnvs[0]!.RUNNER_CONTEXT!)).toMatchObject({ user: 'u-1', userName: 'Bo', approvedBy: 'u-2', approvedByName: 'Cy' });
+            // Decided: nothing waits any more, a second answer finds none, and the log never has the input.
+            expect((await given.call('GET', '/v1/chats/b1b2c3d4', { key: given.key })).json.approval).toBeUndefined();
+            expect((await given.call('POST', `/v1/chats/b1b2c3d4/approvals/${view.approval.id}`, { key: given.key, body: { approved: true } })).json).toEqual({ answered: false });
+            expect(JSON.stringify(given.lines)).not.toContain('Hello');
+            expect(given.lines.find((line) => line.msg === 'agent chat approval decided')).toMatchObject({ approved: true, by: 'u-2' });
+        });
+
+        it('rejected: the agent is told why and the tool never runs; a decision that is not one is refused', async () => {
+            const given = await publish();
+            const replying = given.message('b1b2c3d4', { text: 'Publish it.' });
+            const view = await waiting(given);
+            expect((await given.call('POST', `/v1/chats/b1b2c3d4/approvals/${view.approval.id}`, { key: given.key, body: { approved: 'yes' } })).status).toBe(400);
+            await given.call('POST', `/v1/chats/b1b2c3d4/approvals/${view.approval.id}`, { key: given.key, body: { approved: false, reason: 'not today' } });
+            const events = await replying;
+            expect(events.find((event) => event.type === 'approval-decided')).toMatchObject({ approved: false, reason: 'not today' });
+            expect(events.find((event) => event.type === 'text')?.text).toContain('refused: The person did not approve it: not today');
+            expect(given.toolEnvs).toHaveLength(0);
+        });
+
+        it('nobody answers in time: it is rejected as expired', async () => {
+            const given = await publish({ approvalWaitMs: 50 });
+            const events = await given.message('b1b2c3d4', { text: 'Publish it.' });
+            expect(events.find((event) => event.type === 'approval-decided')).toMatchObject({ approved: false, expired: true });
+            expect(events.find((event) => event.type === 'text')?.text).toContain('nobody answered in time');
+            expect(given.toolEnvs).toHaveLength(0);
+        });
+
+        it('the person stops the reply: the call waiting is rejected and the reply ends at once', async () => {
+            const given = await publish();
+            const replying = given.message('b1b2c3d4', { text: 'Publish it.' });
+            await waiting(given);
+            expect((await given.call('POST', '/v1/chats/b1b2c3d4/stop', { key: given.key })).status).toBe(200);
+            const events = await replying;
+            expect(events.find((event) => event.type === 'approval-decided')).toMatchObject({ approved: false, reason: 'the person stopped the reply' });
+            expect(given.toolEnvs).toHaveLength(0);
+        });
+
+        it('a tool shown as a card: its output in the chat too', async () => {
+            const given = await publish({}, { display: 'card' });
+            const events = await given.message('b1b2c3d4', { text: 'Publish it.' });
+            expect(events.find((event) => event.type === 'tool-result')).toMatchObject({ tool: 'cms/publish', output: { paths: ['/a', '/b'] } });
+            expect(events.some((event) => event.type === 'approval')).toBe(false);
+        });
+    });
+
+    it('#36: a tool with GitHub gets a token of one call for the repository of the project, never the key of the App', async () => {
+        const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
+        const MINTED = `ghs_${'7'.repeat(36)}`;
+        const asked: Array<{ url: string; body?: Record<string, unknown> }> = [];
+        const fetchGitHub = (async (url: string | URL, init?: RequestInit) => {
+            asked.push({ url: String(url), ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}) });
+            return new Response(JSON.stringify({ token: MINTED, expires_at: '2030-01-01T00:00:00Z' }), { status: 201 });
+        }) as typeof fetch;
+        const given = await start(async ({ call }) => {
+            const wrote = await call('cms__open_cr', { title: 'A CR' });
+            return wrote.isError ? `failed: ${String(wrote.result)}` : 'opened';
+        }, { fetch: fetchGitHub });
+        await given.register('tool', 'open_cr', toolFiles('open_cr', '1.0.0', {
+            effect: 'write', inputSchema: object({ title: { type: 'string' } }), outputSchema: object({}),
+            connections: ['github', 'memory'], github: { issues: 'write' }, network: ['api.github.com'], project: true,
+        }));
+        expect((await given.register('agent', 'designer', designer(['open_cr']))).status).toBe(201);
+        await given.call('PUT', '/v1/tenant/packages', { key: given.key, body: { agents: ['cms/designer'], tools: ['cms/open_cr'] } });
+        const headers = { 'x-runner-app': 'playbook', 'x-runner-project': 'acme/site' };
+        await given.call('POST', '/v1/chats', { key: given.key, headers, body: { id: 'f1e2d3c4', agent: 'cms/designer' } });
+        // No configuration of the project yet: the tool cannot run.
+        expect((await given.message('f1e2d3c4', { text: 'Open it.' })).find((event) => event.type === 'text')?.text).toContain('needs-config');
+        expect((await given.call('PUT', '/v1/tenant/projects/acme/site', { key: given.key, body: { repository: 'acme/site', branches: { work: 'develop' } } })).status).toBe(200);
+        // Without the connections of the tenant it still cannot.
+        expect((await given.message('f1e2d3c4', { text: 'Open it.' })).find((event) => event.type === 'text')?.text).toContain('needs-config');
+        await given.call('PUT', '/v1/tenant/connections/github', { key: given.key, body: { appId: '12', privateKey, installationId: '77', webhookSecret: 'hook-secret' } });
+        await given.call('PUT', '/v1/tenant/connections/memory', { key: given.key, body: { url: 'https://memory.example', key: 'memory-key' } });
+        expect((await given.message('f1e2d3c4', { text: 'Open it.' })).find((event) => event.type === 'text')?.text).toBe('opened');
+        expect(asked).toEqual([{ url: 'https://api.github.com/app/installations/77/access_tokens', body: { repositories: ['site'], permissions: { issues: 'write' } } }]);
+        const env = given.toolEnvs.at(-1)!;
+        expect(JSON.parse(env.RUNNER_TOOL_CONNECTIONS!)).toEqual({ github: { token: MINTED, repository: 'acme/site' }, memory: { url: 'https://memory.example', key: 'memory-key' } });
+        expect(JSON.parse(env.RUNNER_PROJECT!)).toEqual({ name: 'acme/site', repository: 'acme/site', branches: { work: 'develop' } });
+        expect(JSON.stringify(env)).not.toContain('PRIVATE KEY');
+        expect(JSON.stringify(env)).not.toContain('hook-secret');
+        const logged = JSON.stringify(given.lines);
+        for (const secret of [MINTED, 'memory-key', 'PRIVATE KEY']) expect(logged).not.toContain(secret);
+        expect(readFileSync(join(given.dataDir, 'tenants', 'acme', 'agent-chats', 'f1e2d3c4', 'meta.json'), 'utf8')).not.toContain(MINTED);
+    });
+
+    it('#36: the configuration of a project: set, read, taken away; no secrets; another tenant does not see it', async () => {
+        const given = await start();
+        const path = '/v1/tenant/projects/acme/site';
+        expect((await given.call('GET', path, { key: given.key })).status).toBe(404);
+        expect((await given.call('PUT', path, { key: given.key, body: { repository: 'acme/site', deploy: { secretName: 'DEPLOY_KEY' } } })).json).toMatchObject({ error: 'invalid', problems: ['no secrets in the configuration of a project: /deploy/secretName'] });
+        expect((await given.call('PUT', path, { key: given.key, body: { repository: 'not a repository' } })).json).toMatchObject({ problems: ['repository must be owner/name'] });
+        expect((await given.call('PUT', path, { key: given.key, body: { repository: 'acme/site', deploy: { name: 'production' } } })).status).toBe(200);
+        expect((await given.call('GET', path, { key: given.key })).json).toEqual({ repository: 'acme/site', deploy: { name: 'production' } });
+        expect(existsSync(join(given.dataDir, 'tenants', 'acme', 'config', 'projects', `${Buffer.from('acme/site').toString('base64url')}.json`))).toBe(true);
+        expect((given.runtime.projects.get('other', 'acme/site'))).toBeUndefined();
+        expect((await given.call('DELETE', path, { key: given.key })).json).toEqual({ removed: true });
+        expect((await given.call('GET', path, { key: given.key })).status).toBe(404);
     });
 
     it('#30: its tools get the context of the chat: the app gave some, its app, project, chat and agent win', async () => {

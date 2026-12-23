@@ -13,6 +13,7 @@ import { PACKAGE_KINDS, PackageError, PackageStore, FULL_NAME, groupOf, type Age
 import { githubIssuesFiles, isGitHubIssues } from './githubIssues.ts';
 import { validate } from './schema.ts';
 import { writeTar } from './tar.ts';
+import type { ToolEnv } from './toolConnections.ts';
 import { OPENCODE_GO } from './accounts.ts';
 import { CLAUDE_CODE, accountKey, connectedAccounts } from './providers.ts';
 
@@ -222,6 +223,11 @@ export type RunnerDeps = {
      * tenant, the workflow of the package); none: nothing.
      */
     typeConfig?: (tenant: string, manifest: WorkflowManifest) => Record<string, string>;
+    /**
+     * Runner #36: the variables of a tool from its tenant, when its manifest asks for them: its connections
+     * (RUNNER_TOOL_CONNECTIONS) and the configuration of its project (RUNNER_PROJECT); none: nothing.
+     */
+    toolEnv?: ToolEnv;
 };
 
 export type RunScope = {
@@ -504,6 +510,7 @@ export class PackageRunner {
         const missing = this.missingConfig(scope.tenant, request.name, manifest);
         if (missing.length) throw new PackageError('needs-config', 409, missing);
         const config = this.deps.tenants.config(scope.tenant, request.name);
+        const extra = this.deps.toolEnv ? await this.deps.toolEnv(scope.tenant, manifest, request.context) : {};
         const running = this.running.get(scope.tenant) ?? 0;
         if (running >= this.deps.maxToolsPerTenant) throw new PackageError('busy', 429);
         this.running.set(scope.tenant, running + 1);
@@ -517,6 +524,7 @@ export class PackageRunner {
                 env: {
                     RUNNER_TOOL_CONFIG: JSON.stringify(config),
                     ...(request.context ? { RUNNER_CONTEXT: JSON.stringify(request.context) } : {}),
+                    ...extra,
                 },
                 network: manifest.network.length > 0,
                 stdin: Buffer.from(JSON.stringify(request.input), 'utf8'),

@@ -125,6 +125,23 @@ start (`chats.start(id, { agent, context })`), then the app and the project of t
 `X-Runner-Project` at its start), its id (`chat`) and its agent (`agent`). These last win: neither the app's context
 nor the agent can say another project. The context never goes to the log.
 
+**Tools that write, approved by a person (runner #36).** The tools of the agent that write (`effect: "write"`) run in
+its chat too. One that says `approval: "person"` waits first: the chat sends an `approval` event (the tool, its input,
+until when) and keeps it (`chats.get(id)` gives it back to a page that opens again); `chats.approve(id, call, {
+approved, by, reason?, input? })` decides it, and the agent is told when it was rejected. It waits as long as a call
+of a tool may (14 minutes, less the time of the tool), then it is rejected as `expired`; stopping or closing the chat
+rejects it at once. The app says who wrote each message (`by` in `chats.send`) and who decided: the tool gets them in
+`RUNNER_CONTEXT` (`user`, `userName`, `approvedBy`, `approvedByName`); the runner does not check who they are, the
+app decides who may write and approve. A tool with `display: "card"` also sends its output to the chat
+(`tool-result`).
+
+A tool may ask for what the organization has on the runner: `connections: ["github"]` gets, in
+`RUNNER_TOOL_CONNECTIONS`, a token of the installation of its GitHub App asked for that call only, limited to the
+repository of the project and to the permissions in `github` (`{ "issues": "write" }`), never the private key;
+`"memory"` the address and key of its memory. `project: true` gets the configuration of the project of its chat or
+run in `RUNNER_PROJECT`, which the app pushes with `client.setProject(project, { repository, … })` (no secrets: it
+names them, never their values). Without them the tool answers `needs-config`.
+
 ### Workflows (2.9)
 
 A **workflow** is work in the background that starts by itself: a package (`kind: "workflow"`) with its triggers

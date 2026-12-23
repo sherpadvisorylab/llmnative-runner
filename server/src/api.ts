@@ -16,6 +16,7 @@ import { migrateTenants } from './migrate.ts';
 import { sendWebResponse, toWebRequest } from './modules.ts';
 import { PACKAGE_KINDS, PACKAGE_MAX_BYTES, PackageError, ownerFor, type ConfigField, type PackageKind, type PackageView } from './packages.ts';
 import { isConnection } from './connections.ts';
+import { PROJECT_LABEL } from './projects.ts';
 import { runRequestOf, type RunScope } from './run.ts';
 import { RunError, RunService, type RunEvent } from './runs.ts';
 import { WEBHOOK_ID, WEBHOOK_MAX_BODY, WorkflowError } from './workflows.ts';
@@ -55,6 +56,7 @@ import type { Runtime } from './runtime.ts';
 //   POST /v1/tenant/workflows/<o>/<n>/webhooks/<trigger>/rotate  (tenant, packages:tenant) 2.9: a new address
 //   POST /v1/tenant/workflows/<o>/<n>/applies/<run>/approve|reject  (tenant, run) 2.9: an `apply` waiting for a person
 //   GET|PUT /v1/tenant/connections/<github|memory>       (tenant, packages:tenant) #14: a connection of the tenant, names only
+//   GET|PUT|DELETE /v1/tenant/projects/<project>         (tenant, packages:tenant) #36: the configuration of a project
 //   POST /v1/tenant/connections/github/webhook/rotate    (tenant, packages:tenant) #14: a new address for its GitHub App
 //   GET|PUT /v1/platform/notify                          (platform of an app) 2.9: where it hears of the runs of its workflows
 //   POST /v1/run                                         (tenant, run) runs a package switched on, synchronously; 2.8: with
@@ -65,6 +67,8 @@ import type { Runtime } from './runtime.ts';
 //   DELETE /v1/sessions/<id>                             (tenant, run) 2.8: the work area of a session
 //   POST /v1/complete                                    (tenant, complete) one answer
 //   /v1/chats…                                           (tenant, chat) chats with a harness, NDJSON replies
+//   GET  /v1/chats/<id>, POST /v1/chats/<id>/approvals/<call>  (tenant, run) #36: an agent chat, what waits for the
+//                                                        person; a call of a tool approved or rejected
 //   POST /v1/internal/<tenant>/chats/<id>/tool           (token of the chat) a call of a tool, from its container
 //   GET  /console/…                                      the console (admin token)
 //   ANY  /v1/modules/<name>/…                            a module of the image, for one tenant (modules.ts)
@@ -84,8 +88,6 @@ const MAX_COMPLETION = 1024 * 1024;
 /** A message of a chat with its files (15 MB at most, in base64). */
 const MAX_CHAT_MESSAGE = 25 * 1024 * 1024;
 
-/** A project as an app names it in a label (a site, a repository): never a path the runner reads. */
-const PROJECT_LABEL = /^[A-Za-z0-9][A-Za-z0-9._\/-]{0,127}$/;
 type Caller = { kind: 'admin' } | { kind: 'platform'; key: KeyRecord } | { kind: 'project'; key: KeyRecord };
 
 class HttpError extends Error {
@@ -448,11 +450,16 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
             return send(response, started.resumed ? 200 : 201, started);
         }
         if (!id || !chats.has(scope.tenant, id)) throw new HttpError(404, 'no-chat');
+        // Runner #36: what waits for the person (its questions, a call to approve), for a page that opens again.
+        if (!action && request.method === 'GET') return send(response, 200, chats.view(runScope, id));
+        if (action === 'approvals' && rest.length === 1 && request.method === 'POST') {
+            return send(response, 200, { answered: chats.approve(runScope, id, rest[0]!, await json(request)) });
+        }
         if (!action && request.method === 'DELETE') {
             const forget = url.searchParams.get('forget') === 'true';
             return send(response, 200, { closed: await chats.close(runScope, id, forget), ...(forget ? { forgotten: true } : {}) });
         }
-        if (action === 'stop' && request.method === 'POST') return send(response, 200, { stopped: await tenant.chats.stop(id) });
+        if (action === 'stop' && request.method === 'POST') return send(response, 200, { stopped: await chats.stop(runScope, id) });
         if (action === 'files' && request.method === 'GET') {
             const files = await chats.files(runScope, id);
             if (!rest.length) return send(response, 200, { ...files, files: files.files.map(({ path, status, content }) => ({ path, status, bytes: Buffer.byteLength(content, 'utf8') })) });
@@ -465,7 +472,7 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
             const body = await json(request, MAX_CHAT_MESSAGE);
             const files = chatFilesOf(body.attachments);
             if (!files) throw new HttpError(400, 'invalid-files');
-            return streamMessage(response, () => void tenant.chats.stop(id), (emit) => chats.send(runScope, id, body, files, emit));
+            return streamMessage(response, () => void chats.stop(runScope, id), (emit) => chats.send(runScope, id, body, files, emit));
         }
         throw new HttpError(404, 'not found');
     }
@@ -728,6 +735,30 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
         throw new HttpError(404, 'not found');
     }
 
+    // Runner #36: the configuration of the projects of a tenant, pushed by its app for the tools of its chats and runs.
+    async function tenantProjects(request: IncomingMessage, response: ServerResponse, caller: Caller, parts: string[]) {
+        const scope = scopeOf(request, caller);
+        need(caller, 'packages:tenant');
+        const project = parts.map((part) => decodeURIComponent(part)).join('/');
+        if (!PROJECT_LABEL.test(project)) throw new HttpError(404, 'not found');
+        if (request.method === 'GET') {
+            const config = runtime.projects.get(scope.tenant, project);
+            if (!config) throw new HttpError(404, 'no-project');
+            return send(response, 200, config);
+        }
+        if (request.method === 'PUT') {
+            const config = runtime.projects.set(scope.tenant, project, await json(request));
+            log('project set', { tenant: scope.tenant, project, by: keyName(caller) });
+            return send(response, 200, config);
+        }
+        if (request.method === 'DELETE') {
+            const removed = runtime.projects.remove(scope.tenant, project);
+            if (removed) log('project removed', { tenant: scope.tenant, project, by: keyName(caller) });
+            return send(response, 200, { removed });
+        }
+        throw new HttpError(404, 'not found');
+    }
+
     // Runner #14: the connections of a tenant (its GitHub App, its memory): set by its app, never read back.
     async function tenantConnections(request: IncomingMessage, response: ServerResponse, caller: Caller, parts: string[]) {
         const scope = scopeOf(request, caller);
@@ -979,6 +1010,7 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
             if (area === 'tenant' && rest[0] === 'packages') return await tenantPackages(request, response, caller, rest.slice(1));
             if (area === 'tenant' && rest[0] === 'workflows') return await tenantWorkflows(request, response, caller, rest.slice(1));
             if (area === 'tenant' && rest[0] === 'connections') return await tenantConnections(request, response, caller, rest.slice(1));
+            if (area === 'tenant' && rest[0] === 'projects' && rest.length > 1) return await tenantProjects(request, response, caller, rest.slice(1));
             if (area === 'run' && !rest.length && request.method === 'POST') {
                 const scope = scopeOf(request, caller);
                 need(caller, 'run');

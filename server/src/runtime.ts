@@ -1,4 +1,6 @@
 import { TenantConnections } from './connections.ts';
+import { TenantProjects } from './projects.ts';
+import { toolConnections } from './toolConnections.ts';
 import { builtInPackages, githubIssuesConfig, isPackageOfBefore } from './githubIssues.ts';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
@@ -54,6 +56,8 @@ export type RuntimeDeps = {
     workflowMinuteMs?: number;
     /** Runner #20: the wait before a repository at the CI gate is looked at again, ms (short in the tests). */
     gateAgainMs?: number;
+    /** Runner #36: how long the approval of a call of a tool in an agent chat waits (tests); by default approvalWaitMs. */
+    approvalWaitMs?: number;
     now?: () => number;
 };
 
@@ -81,6 +85,8 @@ export class Runtime {
     readonly tenantPackages: TenantPackages;
     /** Runner #14: the connections of the tenants: their GitHub App, their memory. */
     readonly connections: TenantConnections;
+    /** Runner #36: the configuration of the projects of the tenants, pushed by their apps for their tools. */
+    readonly projects: TenantProjects;
     readonly runs: PackageRunner;
     /** 2.8: the runs in the background, their queue and their events. */
     readonly background: RunService;
@@ -110,6 +116,7 @@ export class Runtime {
         this.packages = new PackageStore(dir, deps.now, builtInPackages(deps.config.version));
         this.tenantPackages = new TenantPackages(dir);
         this.connections = new TenantConnections(dir);
+        this.projects = new TenantProjects(dir);
         this.limits = deps.limits ?? Runtime.limitsOf(deps.config);
         this.runs = new PackageRunner({
             store: this.packages,
@@ -120,6 +127,8 @@ export class Runtime {
             maxRuns: () => this.limits.current().maxRuns,
             // Runner #14: the hooks of a workflow `github-issues` get the connections of the tenant and the workflow of the package.
             typeConfig: (tenant, manifest) => githubIssuesConfig(manifest, this.connections.values(tenant, 'github'), this.connections.values(tenant, 'memory'), this.packageOfBefore(tenant)),
+            // Runner #36: the tools get the connections and the project they ask for.
+            toolEnv: toolConnections({ connections: this.connections, projects: this.projects, ...(deps.fetch ? { fetch: deps.fetch } : {}), ...(deps.now ? { now: deps.now } : {}) }),
             log: deps.log,
             ...(deps.now ? { now: deps.now } : {}),
         });
@@ -144,6 +153,7 @@ export class Runtime {
             choice: (tenant, key) => this.choices.find(tenant, key),
             log: deps.log,
             ...(deps.now ? { now: deps.now } : {}),
+            ...(deps.approvalWaitMs ? { approvalWaitMs: deps.approvalWaitMs } : {}),
         });
         this.workflows = new Workflows({
             dataDir: dir,

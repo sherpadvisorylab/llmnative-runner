@@ -4,6 +4,28 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [Unreleased]
+
+### Added
+- Agent chats run the tools of their agent that write (runner #36). A tool with `approval: "person"` waits for a
+  person: event `approval` (tool, input, until), kept in the chat (`GET /v1/chats/<id>`, client `chats.get`), decided
+  with `POST /v1/chats/<id>/approvals/<call>` (client `chats.approve`), event `approval-decided`. It waits as long as a
+  call of a tool may (14 minutes less the time of the tool), then it is rejected as expired; stopping or closing the
+  chat rejects it at once.
+- Who wrote a message (`by` in the body of a message of an agent chat) and who approved a call reach the tool in
+  `RUNNER_CONTEXT` (`user`, `userName`, `approvedBy`, `approvedByName`).
+- Tool manifest: `connections` (`github`, `memory`), `github` (the permissions of its token), `project`, `display`.
+  A tool with GitHub gets a token of the installation of the tenant asked for that call, limited to the repository of
+  the project and its permissions, in `RUNNER_TOOL_CONNECTIONS`; never the private key of the App.
+- The configuration of the projects of a tenant: `GET|PUT|DELETE /v1/tenant/projects/<project>` (client `project`,
+  `setProject`, `removeProject`), given to the tools that declare `project` in `RUNNER_PROJECT`. A field named as a
+  secret is refused.
+- A tool with `display: "card"` sends its output to the chat too (event `tool-result`).
+
+### Fixed
+- `openapi/v1.yaml` is valid YAML again: the request body of `POST /v1/chats` had been cut inside its pattern, and an
+  older copy of the paths of the chats followed it.
+
 ## [2.23.0] - 2026-12-23
 
 ### Changed
