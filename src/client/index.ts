@@ -140,11 +140,19 @@ export type RunnerWorkflowManifest = {
     };
     agents: string[]; tools: string[];
 };
-/** A package of the catalog: `name` is `<owner>/<name>`. */
+/** Runner #33: an app that uses a package, with the version it registered and when. */
+export type RunnerPackageInstallation = { app: string; version: string; at: string };
+/**
+ * A package of the catalog. Runner #33: `name` is its identity, `<group>/<name>`; `installedBy` the apps that use it;
+ * `tenant` the tenant whose copy it is. `owner` (deprecated): the asking app when it uses it, else the first that does.
+ */
 export type RunnerPackage = {
     kind: RunnerPackageKind; name: string; owner: string; version: string; digest: string; size: number; registeredAt: string;
+    installedBy: RunnerPackageInstallation[]; tenant?: string;
     status: 'ready' | 'broken'; problem?: string; manifest: RunnerToolManifest | RunnerAgentManifest | RunnerWorkflowManifest;
 };
+/** Runner #33: the path of a package name, `<name>` or `<group>/<name>`, each part encoded. */
+const packagePath = (name: string) => name.split('/').map(encodeURIComponent).join('/');
 /** `workflows` from 2.9 (the runner gives it always; a list without it switches every workflow off). */
 export type RunnerActivePackages = { agents: string[]; tools: string[]; workflows?: string[] };
 /** 2.9: a workflow for the tenant: whether it is on, the address of its webhooks, its times, an `apply` waiting. */
@@ -552,9 +560,22 @@ export class RunnerClient {
         return (await this.request<{ packages: RunnerPackage[] }>('GET', '/v1/packages')).packages;
     }
 
-    /** Registers or replaces a package of the app of the platform key: a tar in gzip, with the canonical digest of its files. */
-    async registerPackage(kind: RunnerPackageKind, name: string, archive: Uint8Array, digest?: string): Promise<{ result: 'created' | 'replaced' | 'unchanged'; package: RunnerPackage }> {
-        const response = await (this.options.fetch ?? fetch)(`${this.options.url}/v1/packages/${kind}/${encodeURIComponent(name)}`, {
+    /**
+     * Registers or replaces a package for the app of the platform key: a tar in gzip, with the canonical digest of its
+     * files. Runner #33: `name` is its identity, `<group>/<name>` (a name alone is `<app>/<name>`); any app may replace
+     * it, but not with a version older than the one another app installed (409 `newer-installed`).
+     */
+    registerPackage(kind: RunnerPackageKind, name: string, archive: Uint8Array, digest?: string): Promise<{ result: 'created' | 'replaced' | 'unchanged'; package: RunnerPackage }> {
+        return this.putPackage(`/v1/packages/${kind}/${packagePath(name)}`, archive, digest);
+    }
+
+    /** Runner #33: registers the copy of a package for the tenant of the client: for it, it takes the place of the common one. */
+    registerTenantPackage(kind: RunnerPackageKind, name: string, archive: Uint8Array, digest?: string): Promise<{ result: 'created' | 'replaced' | 'unchanged'; package: RunnerPackage }> {
+        return this.putPackage(`/v1/tenant/packages/${kind}/${packagePath(name)}`, archive, digest);
+    }
+
+    private async putPackage(path: string, archive: Uint8Array, digest?: string): Promise<{ result: 'created' | 'replaced' | 'unchanged'; package: RunnerPackage }> {
+        const response = await (this.options.fetch ?? fetch)(`${this.options.url}${path}`, {
             method: 'PUT',
             headers: { ...(await this.headers(false)), 'content-type': 'application/gzip', ...(digest ? { 'x-package-digest': digest } : {}) },
             body: archive as BodyInit,
@@ -564,11 +585,17 @@ export class RunnerClient {
         return data as { result: 'created' | 'replaced' | 'unchanged'; package: RunnerPackage };
     }
 
+    /** Takes the app off a package (runner #33): its files go only when no other app uses it. */
     async removePackage(kind: RunnerPackageKind, name: string): Promise<boolean> {
-        return (await this.request<{ removed: boolean }>('DELETE', `/v1/packages/${kind}/${encodeURIComponent(name)}`)).removed;
+        return (await this.request<{ removed: boolean }>('DELETE', `/v1/packages/${kind}/${packagePath(name)}`)).removed;
     }
 
-    /** Takes away every package of the app (when it disconnects the runner). */
+    /** Runner #33: takes the app off the copy of a package of the tenant of the client. */
+    async removeTenantPackage(kind: RunnerPackageKind, name: string): Promise<boolean> {
+        return (await this.request<{ removed: boolean }>('DELETE', `/v1/tenant/packages/${kind}/${packagePath(name)}`)).removed;
+    }
+
+    /** Takes the app off every package (when it disconnects the runner): the packages deleted, no other app using them. */
     async removeAllPackages(): Promise<Array<{ kind: RunnerPackageKind; name: string }>> {
         return (await this.request<{ removed: Array<{ kind: RunnerPackageKind; name: string }> }>('DELETE', '/v1/packages')).removed;
     }

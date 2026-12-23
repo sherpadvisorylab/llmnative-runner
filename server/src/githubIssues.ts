@@ -209,7 +209,7 @@ export function builtInPackages(version: string): Array<{ record: StoredPackage;
     ];
     const lines = files.map((file) => `${file.path}\0${createHash('sha256').update(file.data).digest('hex')}\n`).sort();
     const record: StoredPackage = {
-        kind: 'agent', name: GITHUB_ISSUES_AGENT, owner: BUILT_IN_OWNER, version,
+        kind: 'agent', name: GITHUB_ISSUES_AGENT, installedBy: [], builtIn: true, version,
         digest: `sha256:${createHash('sha256').update(lines.join('')).digest('hex')}`,
         size: files.reduce((sum, file) => sum + file.data.length, 0), registeredAt: '2026-12-18T00:00:00.000Z', manifest,
     };

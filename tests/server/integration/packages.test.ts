@@ -104,14 +104,43 @@ describe('packages over HTTP', () => {
         // The catalog is for every key, a tenant's too.
         const key = await tenant('acme');
         expect((await call('GET', '/v1/packages', { key })).json.packages).toMatchObject([{ name: 'cms/read_sitemap', version: '1.0.0' }]);
-        // Another app: its own namespace, never the packages of the first.
-        expect((await call('DELETE', '/v1/packages/tool/read_sitemap', { key: crm })).status).toBe(403);
+        // Another app: a name alone is in its own group; it cannot take off a package it does not use.
+        expect((await call('DELETE', '/v1/packages/tool/read_sitemap', { key: crm })).status).toBe(404);
+        expect((await call('DELETE', '/v1/packages/tool/cms/read_sitemap', { key: crm })).json).toEqual({ error: 'not-installed' });
         expect((await put(crm, 'tool', 'read_sitemap', archiveOf(files))).json.package.name).toBe('crm/read_sitemap');
         // A tenant key does not register.
         expect((await put(key, 'tool', 'x', archiveOf(files))).status).toBe(403);
         // The app disconnects: its packages go, the others stay.
-        expect((await call('DELETE', '/v1/packages', { key: cms })).json.removed).toEqual([{ kind: 'tool', name: 'cms/read_sitemap' }]);
+        expect((await call('DELETE', '/v1/packages', { key: cms })).json).toEqual({ removed: [{ kind: 'tool', name: 'cms/read_sitemap' }], kept: [] });
         expect((await call('GET', '/v1/packages', { key })).json.packages.map((item: { name: string }) => item.name)).toEqual(['crm/read_sitemap']);
+    });
+
+    // Runner #33: a package by its identity, for more apps, and the copy of a tenant.
+    it('two apps install one package by its identity; a tenant has its own copy', async () => {
+        const { call, cms, crm, tenant } = await start();
+        const put = (key: string, path: string, raw: Buffer) => call('PUT', path, { key, raw });
+        const shared = '/v1/packages/agent/software-delivery/classifier';
+        expect((await put(cms, shared, archiveOf(agentFiles()))).json).toMatchObject({ result: 'created', package: { name: 'software-delivery/classifier', owner: 'cms', installedBy: [{ app: 'cms' }] } });
+        expect((await put(crm, shared, archiveOf(agentFiles()))).json).toMatchObject({ result: 'unchanged', package: { owner: 'crm', installedBy: [{ app: 'cms' }, { app: 'crm' }] } });
+        // `owner` of before: the asking app when it uses the package.
+        expect((await call('GET', '/v1/packages', { key: crm })).json.packages).toMatchObject([{ name: 'software-delivery/classifier', owner: 'crm' }]);
+        const acme = await tenant('acme');
+        const other = await tenant('other');
+        // The copy of a tenant: a platform key with the tenant; a key of the tenant does not register.
+        const copy = archiveOf(agentFiles('classifier', { label: 'Classifier of acme' }));
+        expect((await call('PUT', '/v1/tenant/packages/agent/software-delivery/classifier', { key: acme, raw: copy })).status).toBe(403);
+        const mine = await call('PUT', '/v1/tenant/packages/agent/software-delivery/classifier', { key: cms, raw: copy, headers: { 'x-runner-tenant': 'acme' } });
+        expect(mine.json).toMatchObject({ result: 'created', package: { tenant: 'acme', manifest: { label: 'Classifier of acme' } } });
+        const labels = async (key: string) => (await call('GET', '/v1/packages', { key })).json.packages.map((item: { name: string; manifest: { label: string } }) => [item.name, item.manifest.label]);
+        expect(await labels(acme)).toEqual([['software-delivery/classifier', 'Classifier of acme']]);
+        expect(await labels(other)).toEqual([['software-delivery/classifier', 'Classifier']]);
+        expect((await call('GET', '/v1/packages', { key: cms })).json.packages.map((item: { tenant?: string }) => item.tenant ?? null)).toEqual([null, 'acme']);
+        // cms disconnects: the copy of acme goes, the common one stays for crm.
+        expect((await call('DELETE', '/v1/packages', { key: cms })).json).toEqual({
+            removed: [{ kind: 'agent', name: 'software-delivery/classifier', tenant: 'acme' }],
+            kept: [{ kind: 'agent', name: 'software-delivery/classifier' }],
+        });
+        expect(await labels(acme)).toEqual([['software-delivery/classifier', 'Classifier']]);
     });
 
     it('a package runs only for a tenant that switched it on; a tool gets its configuration, which never comes back', async () => {
@@ -139,6 +168,20 @@ describe('packages over HTTP', () => {
         expect(JSON.stringify(lines)).not.toContain('hunter2');
         expect(JSON.stringify(lines)).not.toContain('example.com');
         expect(lines).toContainEqual(expect.objectContaining({ msg: 'package run', tenant: 'acme', package: 'cms/mail', status: 'ok' }));
+    });
+
+    it('runs the copy of a tenant for that tenant only (runner #33)', async () => {
+        const { call, cms, tenant, specs } = await start();
+        const acme = await tenant('acme');
+        const other = await tenant('other');
+        const tool = 'software-delivery/read_sitemap';
+        await call('PUT', `/v1/tenant/packages/tool/${tool}`, { key: cms, raw: archiveOf(toolFiles()), headers: { 'x-runner-tenant': 'acme' } });
+        const run = (key: string) => call('POST', '/v1/run', { key, body: { kind: 'tool', name: tool, input: { url: 'https://example.com' } } });
+        expect((await call('PUT', '/v1/tenant/packages', { key: acme, body: { tools: [tool] } })).status).toBe(200);
+        expect((await run(acme)).json).toMatchObject({ status: 'ok' });
+        expect(specs[0]).toMatchObject({ owner: 'acme' });
+        expect((await call('PUT', '/v1/tenant/packages', { key: other, body: { tools: [tool] } })).status).toBe(200);
+        expect((await run(other)).json).toMatchObject({ error: 'no-package' });
     });
 
     it('checks input and output of a tool, and says a timeout or a failure', async () => {

@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { existsSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -74,7 +74,7 @@ describe('the store', () => {
         expect(packages.register('cms', 'tool', 'read_sitemap', archiveOf(toolFiles())).result).toBe('created');
         expect(packages.register('cms', 'tool', 'read_sitemap', archiveOf([...toolFiles()].reverse())).result).toBe('unchanged');
         const replaced = packages.register('cms', 'tool', 'read_sitemap', archiveOf(toolFiles('read_sitemap', '1.1.0')), digestOf(toolFiles('read_sitemap', '1.1.0')));
-        expect(replaced).toMatchObject({ result: 'replaced', record: { name: 'cms/read_sitemap', owner: 'cms', version: '1.1.0' } });
+        expect(replaced).toMatchObject({ result: 'replaced', previous: '1.0.0', record: { name: 'cms/read_sitemap', version: '1.1.0', installedBy: [{ app: 'cms', version: '1.1.0' }] } });
         expect(JSON.parse(readFileSync(join(dataDir, 'packages', 'tools', 'cms', 'read_sitemap', 'agentico.json'), 'utf8')).version).toBe('1.1.0');
         // Nothing left aside.
         expect(readdirSync(join(dataDir, 'packages')).sort()).toEqual(['.old', '.tmp', 'index.json', 'tools']);
@@ -101,15 +101,85 @@ describe('the store', () => {
         expect(packages.list()).toMatchObject([{ version: '1.0.0', status: 'ready' }]);
     });
 
-    it('takes away one package or every package of an owner', () => {
+    it('takes an app off one package or every package it uses', () => {
         const { dataDir, store: packages } = store();
         packages.register('cms', 'tool', 'read_sitemap', archiveOf(toolFiles()));
         packages.register('cms', 'agent', 'classifier', archiveOf(agentFiles()));
         packages.register('crm', 'agent', 'classifier', archiveOf(agentFiles()));
-        expect(packages.remove('crm', 'tool', 'read_sitemap')).toBe(false);
-        expect(packages.removeAll('cms').map((item) => item.name)).toEqual(['cms/read_sitemap', 'cms/classifier']);
+        expect(packages.remove('crm', 'tool', 'read_sitemap')).toBe('none');
+        expect(packages.remove('crm', 'tool', 'cms/read_sitemap')).toBe('not-installed');
+        expect(packages.removeAll('cms').map((item) => [item.name, item.deleted])).toEqual([['cms/read_sitemap', true], ['cms/classifier', true]]);
         expect(existsSync(join(dataDir, 'packages', 'tools', 'cms', 'read_sitemap'))).toBe(false);
         expect(packages.list().map((item) => item.name)).toEqual(['crm/classifier']);
+    });
+
+    // Runner #33: a package has an identity of its own, not the app's.
+    describe('by identity', () => {
+        const identity = 'software-delivery/classifier';
+
+        it('is one package for two apps, and goes with the last of them', () => {
+            const { dataDir, store: packages } = store();
+            expect(packages.register('playbook', 'agent', identity, archiveOf(agentFiles())).result).toBe('created');
+            expect(packages.register('cms', 'agent', identity, archiveOf(agentFiles())).result).toBe('unchanged');
+            expect(packages.list()).toMatchObject([{ name: identity, installedBy: [{ app: 'playbook', version: '0.1.0' }, { app: 'cms', version: '0.1.0' }] }]);
+            expect(existsSync(join(dataDir, 'packages', 'agents', 'software-delivery', 'classifier', 'agentico.json'))).toBe(true);
+            expect(packages.removeAll('playbook')).toEqual([{ kind: 'agent', name: identity, deleted: false }]);
+            expect(packages.list()).toMatchObject([{ name: identity, installedBy: [{ app: 'cms' }] }]);
+            expect(packages.remove('cms', 'agent', identity)).toEqual({ kind: 'agent', name: identity, deleted: true });
+            expect(existsSync(join(dataDir, 'packages', 'agents', 'software-delivery', 'classifier'))).toBe(false);
+            expect(packages.list()).toEqual([]);
+        });
+
+        it('takes a newer version from any app, never an older one than another app installed', () => {
+            const { store: packages } = store();
+            const tool = 'software-delivery/read_sitemap';
+            packages.register('playbook', 'tool', tool, archiveOf(toolFiles('read_sitemap', '1.2.0')));
+            expect(packages.register('cms', 'tool', tool, archiveOf(toolFiles('read_sitemap', '1.3.0')))).toMatchObject({ result: 'replaced', previous: '1.2.0' });
+            expect(() => packages.register('playbook', 'tool', tool, archiveOf(toolFiles('read_sitemap', '1.2.0')))).toThrow(expect.objectContaining({ status: 409, message: 'newer-installed' }));
+            expect(packages.record('tool', tool)).toMatchObject({ version: '1.3.0' });
+            // An app alone on a package may go back.
+            packages.remove('playbook', 'tool', tool);
+            expect(packages.register('cms', 'tool', tool, archiveOf(toolFiles('read_sitemap', '1.0.0'))).result).toBe('replaced');
+        });
+
+        it('reads an index of before: the owner is the one app that installed a package', () => {
+            const { dataDir, store: packages } = store();
+            packages.register('cms', 'tool', 'read_sitemap', archiveOf(toolFiles()));
+            const index = join(dataDir, 'packages', 'index.json');
+            const before = JSON.parse(readFileSync(index, 'utf8')) as { packages: Array<Record<string, unknown>> };
+            writeFileSync(index, JSON.stringify({ packages: before.packages.map(({ installedBy: _gone, ...record }) => ({ ...record, owner: 'cms' })) }));
+            const again = new PackageStore(dataDir);
+            expect(again.list()).toMatchObject([{ name: 'cms/read_sitemap', installedBy: [{ app: 'cms', version: '1.0.0' }], status: 'ready' }]);
+            expect(again.removeAll('cms')).toMatchObject([{ name: 'cms/read_sitemap', deleted: true }]);
+        });
+
+        it('has the copy of a tenant in its place, for that tenant only', () => {
+            const { dataDir, store: packages } = store();
+            packages.register('playbook', 'agent', identity, archiveOf(agentFiles()));
+            const mine = archiveOf(agentFiles('classifier', { label: 'Classifier of acme' }));
+            expect(packages.register('playbook', 'agent', identity, mine, undefined, 'acme')).toMatchObject({ result: 'created', record: { tenant: 'acme', manifest: { tenant: 'acme' } } });
+            expect(existsSync(join(dataDir, 'tenants', 'acme', 'packages', 'agents', 'software-delivery', 'classifier', 'agentico.json'))).toBe(true);
+            expect(packages.view('agent', identity, 'acme')).toMatchObject({ tenant: 'acme', manifest: { label: 'Classifier of acme' } });
+            expect(packages.snapshot('agent', identity, 'acme')?.record.tenant).toBe('acme');
+            expect(packages.view('agent', identity, 'other')?.tenant).toBeUndefined();
+            expect(packages.view('agent', identity)?.tenant).toBeUndefined();
+            expect(packages.list('acme').map((item) => [item.name, item.tenant])).toEqual([[identity, 'acme']]);
+            expect(packages.list().map((item) => [item.name, item.tenant])).toEqual([[identity, undefined]]);
+            expect(packages.listAll().map((item) => item.tenant)).toEqual([undefined, 'acme']);
+            // Read again from the volume; the app off: both go, the common and the copy.
+            expect(new PackageStore(dataDir).view('agent', identity, 'acme')?.tenant).toBe('acme');
+            expect(packages.removeAll('playbook').map((item) => [item.tenant, item.deleted])).toEqual([[undefined, true], ['acme', true]]);
+            expect(packages.listAll()).toEqual([]);
+        });
+
+        it('finds the tools of an agent in its group, the copy of the tenant first', () => {
+            const { store: packages } = store();
+            packages.register('playbook', 'agent', identity, archiveOf(agentFiles('classifier', { execution: 'harness', tools: ['read_sitemap'] })));
+            expect(packages.view('agent', identity)).toMatchObject({ status: 'broken', problem: 'tools missing: software-delivery/read_sitemap' });
+            packages.register('playbook', 'tool', 'software-delivery/read_sitemap', archiveOf(toolFiles()), undefined, 'acme');
+            expect(packages.view('agent', identity, 'acme')?.status).toBe('ready');
+            expect(packages.view('agent', identity)?.status).toBe('broken');
+        });
     });
 
     it('a tenant switches packages on and configures a tool; secrets are not in the view', () => {
