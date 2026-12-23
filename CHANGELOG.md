@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
-## [Unreleased]
+## [2.23.0] - 2026-12-23
 
 ### Changed
 - A package has an identity of its own, not the app's (runner #33, Playbook #96): its name is `<group>/<name>`, the
