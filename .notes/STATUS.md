@@ -2,6 +2,7 @@
 
 | Versione | Stato | Note |
 |---|---|---|
+| 2.23.0 | ✅ pubblicata | Issue #33: un pacchetto ha un'identità sua (`<group>/<name>`), non dell'app: più app lo installano (`installedBy`), una versione più vecchia di quella di un'altra app è rifiutata (`newer-installed`), i file vanno quando l'ultima app lo toglie; la copia di un tenant (`tenants/<t>/packages`) prende il posto della comune per quel tenant. L'indice di prima si legge com'era; `owner` resta, deprecato. Prerequisito di Agentico CR-093 e di Playbook #96. |
 | 2.22.0 | ✅ pubblicata | Issue #30: gli strumenti di una chat d'agente ricevono `RUNNER_CONTEXT` (il `context` dell'app all'avvio, poi `app`, `project`, `chat` e `agent` della chat, che vincono; mai nel log). Prerequisito di Playbook #88. |
 | 2.21.1 | ✅ pubblicata | Una chat d'agente apre anche un agente `chat: false` (Agentico CR-084: i kit delle sessioni di Playbook); tolto `not-for-chats` della 2.20.0. |
 | 2.21.0 | ✅ pubblicata | Issue #25: i servizi della macchina: container con `llmnative.service=<nome>`, salvataggio del volume dei dati in `BACKUP_DIR` (`BACKUP_KEEP`), lettura di un segreto dichiarato, filtro per app (`llmnative.service.apps`). Da provare su un runner vero: salvataggio e chiave di supermemory sulla macchina di codemegreen. |
