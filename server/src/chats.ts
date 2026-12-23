@@ -34,7 +34,16 @@ export type ChatEvent =
     | { type: 'error'; message: string; outcome?: RunOutcome; after?: string }
     | { type: 'tool-call'; id: string; name: string; input: Record<string, unknown> }
     /** Runner #22: questions with choices of the agent of a chat; the answers come with the next message. */
-    | { type: 'question'; id: string; questions: ChatQuestion[] };
+    | { type: 'question'; id: string; questions: ChatQuestion[] }
+    /** Runner #36: a tool of the agent that writes waits for a person to approve it (`POST …/approvals/<id>`). */
+    | { type: 'approval'; id: string; tool: string; input: Record<string, unknown>; until: string }
+    /** Runner #36: how it was decided: approved (by whom), rejected, or nobody answered in time (`expired`). */
+    | { type: 'approval-decided'; id: string; approved: boolean; by?: ChatPerson; reason?: string; expired?: true }
+    /** Runner #36: the output of a tool shown as a card (`display: "card"`). */
+    | { type: 'tool-result'; id: string; tool: string; output: unknown };
+
+/** Runner #36: a person as the app names them, for a message or a decision: its id and its name. */
+export type ChatPerson = { id: string; name?: string };
 
 /** Runner #22: a question of an agent to the person, with its choices. */
 export type ChatQuestion = { question: string; header?: string; options?: Array<{ label: string; description?: string }>; multiple?: boolean };

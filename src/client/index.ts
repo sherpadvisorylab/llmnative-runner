@@ -111,6 +111,16 @@ export type RunnerToolManifest = {
     kind: 'tool'; name: string; version: string; description: string; runtime: 'node24' | 'python3'; command: string[];
     inputSchema: Record<string, unknown>; outputSchema: Record<string, unknown>; effect: 'read' | 'write'; network: string[];
     config: RunnerPackageConfigField[]; timeoutSeconds: number;
+    /** Runner #36: in an agent chat a person approves each call first (a tool that writes only). */
+    approval?: 'person';
+    /** Runner #36: the connections of the tenant it gets (RUNNER_TOOL_CONNECTIONS): GitHub as a token of one call. */
+    connections?: Array<'github' | 'memory'>;
+    /** Runner #36: with `connections: ["github"]`, the permissions of its token, limited to the repository of the project. */
+    github?: Record<string, 'read' | 'write'>;
+    /** Runner #36: it gets the configuration of the project of its chat or run (RUNNER_PROJECT). */
+    project?: true;
+    /** Runner #36: its output shown in the chat as a card (`tool-result`). */
+    display?: 'card';
 };
 export type RunnerAgentManifest = {
     kind: 'agent'; name: string; version: string; label: string; description: string; execution: 'model' | 'harness';
@@ -292,8 +302,31 @@ export type RunnerChatEvent =
     | { type: 'tool-call'; id: string; name: string; input: Record<string, unknown> }
     /** Runner #22: questions of the agent of a chat, answered with the next message (`answers`, by this id). */
     | { type: 'question'; id: string; questions: RunnerChatQuestion[] }
+    /** Runner #36: a tool of the agent that writes waits for a person (`chats.approve`) until `until`. */
+    | { type: 'approval'; id: string; tool: string; input: Record<string, unknown>; until: string }
+    /** Runner #36: how it was decided: approved (by whom), rejected, or nobody answered in time (`expired`). */
+    | { type: 'approval-decided'; id: string; approved: boolean; by?: RunnerChatPerson; reason?: string; expired?: true }
+    /** Runner #36: the output of a tool shown as a card (`display: "card"` in its manifest). */
+    | { type: 'tool-result'; id: string; tool: string; output: unknown }
     | { type: 'done'; outcome?: RunnerOutcome }
     | { type: 'error'; message: string; outcome?: RunnerOutcome };
+
+/** Runner #36: a person as the app names them: who wrote a message of an agent chat, who decided a call. */
+export type RunnerChatPerson = { id: string; name?: string };
+/** Runner #36: how a person decides a call waiting: `input` runs it with another input. */
+export type RunnerApproval = { approved: boolean; by?: RunnerChatPerson; reason?: string; input?: Record<string, unknown> };
+/** Runner #36: an agent chat as an app shows it again: what waits for the person. */
+export type RunnerAgentChatView = {
+    id: string; agent: string; label: { app?: string; project?: string }; createdAt: string; lastActive: string; messages: number;
+    open: boolean; busy: boolean;
+    question?: { id: string; questions: RunnerChatQuestion[] };
+    approval?: { id: string; tool: string; input: Record<string, unknown>; until: string };
+};
+/**
+ * Runner #36: the configuration of a project of the tenant, for the tools of its chats and runs (`project: true` gets it
+ * in RUNNER_PROJECT); `repository` (owner/name) is the one a GitHub token of a tool of the project reaches. No secrets.
+ */
+export type RunnerProjectConfig = { repository?: string } & Record<string, unknown>;
 
 /** Runner #22: a question of the agent of a chat, with its choices. */
 export type RunnerChatQuestion = { question: string; header?: string; options?: Array<{ label: string; description?: string }>; multiple?: boolean };
@@ -673,6 +706,21 @@ export class RunnerClient {
         return this.request('POST', this.workflowPath(name, `/webhooks/${encodeURIComponent(trigger)}/rotate`));
     }
 
+    /** Runner #36: the configuration of a project of the tenant, as its app pushed it. */
+    project(project: string): Promise<RunnerProjectConfig> {
+        return this.request('GET', `/v1/tenant/projects/${project.split('/').map(encodeURIComponent).join('/')}`);
+    }
+
+    /** Runner #36: the configuration of a project replaced (no secrets: it names them, never their values). */
+    setProject(project: string, config: RunnerProjectConfig): Promise<RunnerProjectConfig> {
+        return this.request('PUT', `/v1/tenant/projects/${project.split('/').map(encodeURIComponent).join('/')}`, config);
+    }
+
+    /** Runner #36: the configuration of a project taken away. */
+    async removeProject(project: string): Promise<boolean> {
+        return (await this.request<{ removed: boolean }>('DELETE', `/v1/tenant/projects/${project.split('/').map(encodeURIComponent).join('/')}`)).removed;
+    }
+
     /** #14: a connection of the tenant (its GitHub App, its memory): which values are given, never the values. */
     connection(name: RunnerConnectionName): Promise<RunnerConnectionView> {
         return this.request('GET', `/v1/tenant/connections/${name}`);
@@ -796,7 +844,8 @@ export class RunnerClient {
         /** A message: its events as they come. Aborting the signal stops the harness. */
         /** With `tools` (2.1) the tools of the chat become these, for this message and the next ones; without, they stay. */
         /** Runner #22: an agent chat takes `answers` (by the id of a `question` event) and needs no `model`. */
-        send: (id: string, message: { text: string; model?: RunnerChatModel; answers?: Record<string, string[][]>; attachments?: Array<{ name: string; mimeType: string; base64: string }>; tools?: RunnerChatTool[]; context?: RunnerLaunchContext; system?: string }, signal?: AbortSignal): AsyncIterable<RunnerChatEvent> =>
+        /** Runner #36: `by`, who wrote it (its tools get it in RUNNER_CONTEXT.user). */
+        send: (id: string, message: { text: string; model?: RunnerChatModel; answers?: Record<string, string[][]>; attachments?: Array<{ name: string; mimeType: string; base64: string }>; tools?: RunnerChatTool[]; context?: RunnerLaunchContext; system?: string; by?: RunnerChatPerson }, signal?: AbortSignal): AsyncIterable<RunnerChatEvent> =>
             this.stream(`/v1/chats/${encodeURIComponent(id)}/messages`, message, signal),
         answerCall: async (id: string, callId: string, answer: { result?: unknown; isError?: boolean }): Promise<boolean> =>
             (await this.request<{ answered: boolean }>('POST', `/v1/chats/${encodeURIComponent(id)}/calls/${encodeURIComponent(callId)}`, answer)).answered,
@@ -806,6 +855,11 @@ export class RunnerClient {
         /** Runner #22: the files an agent chat wrote or changed. */
         files: (id: string): Promise<RunnerAgentChatFiles> => this.request('GET', `/v1/chats/${encodeURIComponent(id)}/files`),
         file: (id: string, path: string): Promise<RunnerAgentChatFile> => this.request('GET', `/v1/chats/${encodeURIComponent(id)}/files/${path.split('/').map(encodeURIComponent).join('/')}`),
+        /** Runner #36: an agent chat, with what waits for the person (its questions, a call to approve). */
+        get: (id: string): Promise<RunnerAgentChatView> => this.request('GET', `/v1/chats/${encodeURIComponent(id)}`),
+        /** Runner #36: a call of a tool waiting for a person, decided; false when none waits with that id. */
+        approve: async (id: string, callId: string, decision: RunnerApproval): Promise<boolean> =>
+            (await this.request<{ answered: boolean }>('POST', `/v1/chats/${encodeURIComponent(id)}/approvals/${encodeURIComponent(callId)}`, decision)).answered,
     };
 
     private async *stream(path: string, body: unknown, signal?: AbortSignal): AsyncIterable<RunnerChatEvent> {

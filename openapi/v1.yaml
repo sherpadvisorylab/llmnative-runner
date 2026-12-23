@@ -55,6 +55,11 @@ components:
         permissions: { type: array, items: { type: string, enum: [complete, chat, 'chat:tools', accounts, 'accounts:tenant', act-as-user, keys, modules, 'packages:tenant', run] } }
         createdAt: { type: string, format: date-time }
         expiresAt: { type: [string, 'null'], format: date-time }
+    ChatPerson:
+      description: 'Runner #36: a person as the app names them (who wrote a message of an agent chat, who decided a call)'
+      type: object
+      properties: { id: { type: string, maxLength: 200 }, name: { type: string, maxLength: 200 } }
+      required: [id]
     ChatEvent:
       description: One line of the NDJSON reply of a chat.
       oneOf:
@@ -63,6 +68,9 @@ components:
         - { type: object, properties: { type: { const: step }, id: { type: string }, label: { type: string }, status: { enum: [running, done] } } }
         - { type: object, properties: { type: { const: tool-call }, id: { type: string }, name: { type: string }, input: { type: object } } }
         - { type: object, description: 'Runner #22, an agent chat: questions of its agent, answered with the next message (answers by this id)', properties: { type: { const: question }, id: { type: string }, questions: { type: array, items: { type: object, properties: { question: { type: string }, header: { type: string }, options: { type: array, items: { type: object, properties: { label: { type: string }, description: { type: string } } } }, multiple: { type: boolean } } } } } }
+        - { type: object, description: 'Runner #36, an agent chat: a tool that writes (approval person) waits for a person until `until` (POST /v1/chats/{id}/approvals/{call})', properties: { type: { const: approval }, id: { type: string }, tool: { type: string }, input: { type: object }, until: { type: string, format: date-time } } }
+        - { type: object, description: 'Runner #36: how it was decided; expired when nobody answered in time', properties: { type: { const: approval-decided }, id: { type: string }, approved: { type: boolean }, by: { $ref: '#/components/schemas/ChatPerson' }, reason: { type: string }, expired: { const: true } } }
+        - { type: object, description: 'Runner #36: the output of a tool with display card', properties: { type: { const: tool-result }, id: { type: string }, tool: { type: string }, output: {} } }
         - { type: object, properties: { type: { const: done } } }
         - { type: object, properties: { type: { const: error }, message: { type: string, description: 'no-credit:<date> when every account ran out' } } }
         - { type: object, properties: { type: { const: ping } }, description: every 15 seconds while the harness works }
@@ -391,6 +399,18 @@ paths:
       summary: (tenant, packages:tenant, 2.19) Sets its values (a string), null takes one away, the others stay; github {appId, privateKey, installationId?, webhookSecret}, memory {url, key}
       requestBody: { content: { application/json: { schema: { type: object, additionalProperties: { type: [string, 'null'] } } } } }
       responses: { '200': { description: the connection }, '400': { description: 'invalid, unknown field: …' } }
+  /v1/tenant/projects/{project}:
+    parameters: [{ name: project, in: path, required: true, description: 'The project as the app labels its chats and runs (X-Runner-Project), its slashes kept in the path', schema: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$' } }]
+    get:
+      summary: '(tenant, packages:tenant, runner #36) The configuration of a project of the tenant, as its app pushed it'
+      responses: { '200': { description: the configuration }, '404': { description: no-project } }
+    put:
+      summary: "(tenant, packages:tenant, runner #36) Replaces it: free JSON (64 KB at most) for the tools of its chats and runs that declare project (RUNNER_PROJECT); repository (owner/name) is the one repository a GitHub token of a tool of the project reaches. A field named as a secret (secret, token, password, key…) is refused: it names secrets, never their values"
+      requestBody: { content: { application/json: { schema: { type: object, properties: { repository: { type: string } } } } } }
+      responses: { '200': { description: the configuration }, '400': { description: 'invalid { problems }' } }
+    delete:
+      summary: '(tenant, packages:tenant, runner #36) Takes it away'
+      responses: { '200': { description: '{ removed }' } }
   /v1/tenant/connections/github/webhook/rotate:
     post:
       summary: (tenant, packages:tenant, 2.19) A new address for the webhook of the GitHub App of the tenant; the old one answers 404 from now
@@ -462,12 +482,13 @@ paths:
   /v1/chats:
     post:
       summary: "(chat) A chat of the person; tools need chat:tools. Runner #22: with agent (chat + run, a key of the tenant, never of a person), a chat of an agent of a package switched on: repository cloned at its start (the variable named by tokenEnv for the clone only: never kept nor in a message), env in every message, secret never kept, its skills and its read tools, the tool question; kept keepDays (1-30, default 7) after it closes, given back at its next message. The same id again: 200 resumed"
-      requestBody: { content: { application/json: { schema: { type: object, properties: { id: { type: string, pattern: '^[a-f0-9]{8}
+      requestBody: { content: { application/json: { schema: { type: object, properties: { id: { type: string, pattern: '^[a-f0-9]{8}$' }, tools: { type: array }, agent: { type: string, description: 'owner/name' }, command: { type: string }, repository: { type: object, properties: { url: { type: string }, ref: { type: string }, tokenEnv: { type: string }, username: { type: string } } }, env: { type: object }, secret: { type: array, items: { type: string } }, keepDays: { type: integer, minimum: 1, maximum: 30 }, choice: { type: object, properties: { project: { type: string }, agent: { type: string } }, description: 'The model the tenant chose (GET|PUT /v1/choices) for its messages without one' }, context: { type: object, additionalProperties: { oneOf: [{ type: string, maxLength: 200 }, { type: number }, { type: boolean }] }, maxProperties: 12, description: 'Runner #30: given to its tools in RUNNER_CONTEXT with app, project, chat and agent of the chat (which win); never logged' } }, required: [id] } } } }
+      responses: { '200': { description: '{ id, resumed } (an agent chat there already)' }, '201': { description: '{ id }' }, '403': { description: 'tenant-only, built-in' }, '404': { description: no-package }, '409': { description: 'exists, not-active, not-harness, tool-not-active, broken' }, '429': { description: busy }, '502': { description: clone-failed } }
   /v1/chats/{id}/messages:
     post:
       summary: (chat) A message; the reply as NDJSON lines (ChatEvent)
       parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
-      requestBody: { content: { application/json: { schema: { type: object, properties: { text: { type: string }, model: { type: object, description: 'Runner #22: optional in an agent chat (the choice of its start, then as a run)', properties: { provider: { type: string }, model: { type: string }, variant: { type: string }, effort: { type: string } } }, answers: { type: object, description: 'Runner #22, an agent chat: { <id of a question event>: [[choices of each question]] }; without, its questions are dropped' }, attachments: { type: array }, tools: { type: array, description: 'Since 2.1: the tools of the chat from this message on (same shape as at the start); absent = the ones it had' } }, required: [text, model] } } } }
+      requestBody: { content: { application/json: { schema: { type: object, properties: { text: { type: string }, model: { type: object, description: 'Runner #22: optional in an agent chat (the choice of its start, then as a run)', properties: { provider: { type: string }, model: { type: string }, variant: { type: string }, effort: { type: string } } }, answers: { type: object, description: 'Runner #22, an agent chat: { <id of a question event>: [[choices of each question]] }; without, its questions are dropped' }, by: { $ref: '#/components/schemas/ChatPerson', description: 'Runner #36, an agent chat: who wrote it; its tools get it in RUNNER_CONTEXT (user, userName)' }, attachments: { type: array }, tools: { type: array, description: 'Since 2.1: the tools of the chat from this message on (same shape as at the start); absent = the ones it had' } }, required: [text, model] } } } }
       responses: { '200': { description: NDJSON, content: { application/x-ndjson: { schema: { $ref: '#/components/schemas/ChatEvent' } } } } }
   /v1/chats/{id}/calls/{call}:
     post:
@@ -480,7 +501,17 @@ paths:
       summary: (chat) Stops the reply being written
       parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
       responses: { '200': { description: '{ stopped }' } }
+  /v1/chats/{id}/approvals/{call}:
+    post:
+      summary: "(chat, run; runner #36) A call of a tool of an agent chat waiting for a person (event approval), decided: approved runs it (with input, if given), rejected tells the agent (reason). Its tool gets approvedBy and approvedByName in RUNNER_CONTEXT. answered false when no call waits with that id"
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }, { name: call, in: path, required: true, schema: { type: string } }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { approved: { type: boolean }, by: { $ref: '#/components/schemas/ChatPerson' }, reason: { type: string, maxLength: 1000 }, input: { type: object } }, required: [approved] } } } }
+      responses: { '200': { description: '{ answered }' }, '400': { description: invalid }, '404': { description: no-chat } }
   /v1/chats/{id}:
+    get:
+      summary: "(chat, run; runner #36) An agent chat as its app shows it again: what waits for the person (its questions, a call to approve while someone waits for it), never a secret"
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: '{ id, agent, label { app?, project? }, createdAt, lastActive, messages, open, busy, question? { id, questions }, approval? { id, tool, input, until } }' }, '404': { description: no-chat } }
     delete:
       summary: "(chat) Closes a chat (its container removed); runner #22, an agent chat: its work area and conversation kept unless forget=true"
       parameters: [{ name: id, in: path, required: true, schema: { type: string } }, { name: forget, in: query, schema: { type: boolean } }]
@@ -495,27 +526,3 @@ paths:
       summary: "(chat, run; runner #22) One of them, with its content"
       parameters: [{ name: id, in: path, required: true, schema: { type: string } }, { name: path, in: path, required: true, schema: { type: string } }]
       responses: { '200': { description: '{ path, status, content }' }, '404': { description: 'no-chat, no-file' } }
- }, tools: { type: array }, agent: { type: string, description: 'owner/name' }, command: { type: string }, repository: { type: object, properties: { url: { type: string }, ref: { type: string }, tokenEnv: { type: string }, username: { type: string } } }, env: { type: object }, secret: { type: array, items: { type: string } }, keepDays: { type: integer, minimum: 1, maximum: 30 }, choice: { type: object, properties: { project: { type: string }, agent: { type: string } }, description: 'The model the tenant chose (GET|PUT /v1/choices) for its messages without one' }, context: { type: object, additionalProperties: { oneOf: [{ type: string, maxLength: 200 }, { type: number }, { type: boolean }] }, maxProperties: 12, description: 'Runner #30: given to its tools in RUNNER_CONTEXT with app, project, chat and agent of the chat (which win); never logged' } }, required: [id] } } } }
-      responses: { '200': { description: '{ id, resumed } (an agent chat there already)' }, '201': { description: '{ id }' }, '403': { description: 'tenant-only, built-in' }, '404': { description: no-package }, '409': { description: 'exists, not-active, not-harness, tool-not-active, broken' }, '429': { description: busy }, '502': { description: clone-failed } }
-  /v1/chats/{id}/messages:
-    post:
-      summary: (chat) A message; the reply as NDJSON lines (ChatEvent)
-      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
-      requestBody: { content: { application/json: { schema: { type: object, properties: { text: { type: string }, model: { type: object, properties: { provider: { type: string }, model: { type: string }, variant: { type: string }, effort: { type: string } } }, attachments: { type: array }, tools: { type: array, description: 'Since 2.1: the tools of the chat from this message on (same shape as at the start); absent = the ones it had' } }, required: [text, model] } } } }
-      responses: { '200': { description: NDJSON, content: { application/x-ndjson: { schema: { $ref: '#/components/schemas/ChatEvent' } } } } }
-  /v1/chats/{id}/calls/{call}:
-    post:
-      summary: (chat) What the client gave for a call of one of its tools
-      parameters: [{ name: id, in: path, required: true, schema: { type: string } }, { name: call, in: path, required: true, schema: { type: string } }]
-      requestBody: { content: { application/json: { schema: { type: object, properties: { result: {}, isError: { type: boolean } } } } } }
-      responses: { '200': { description: '{ answered }' } }
-  /v1/chats/{id}/stop:
-    post:
-      summary: (chat) Stops the reply being written
-      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
-      responses: { '200': { description: '{ stopped }' } }
-  /v1/chats/{id}:
-    delete:
-      summary: (chat) Closes a chat (its container removed)
-      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
-      responses: { '200': { description: '{ closed }' } }

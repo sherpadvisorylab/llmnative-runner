@@ -56,6 +56,26 @@ describe('manifests', () => {
         expect(manifestOf('tool', 'x', [file('agentico.json', { kind: 'workflow' })])).toMatchObject({ problems: expect.arrayContaining(['kind must be "tool"']) });
     });
 
+    it('#36: a tool says its approval, its connections with the permissions of its token, its project and its card', () => {
+        const full = { effect: 'write', approval: 'person', connections: ['github', 'memory'], github: { issues: 'write', contents: 'read' }, network: ['api.github.com'], project: true, display: 'card' };
+        expect(manifestOf('tool', 'open_cr', toolFiles('open_cr', '1.0.0', full))).toMatchObject({ manifest: full });
+        const plain = manifestOf('tool', 'read_sitemap', toolFiles());
+        expect('manifest' in plain && ['approval', 'connections', 'github', 'project', 'display'].some((key) => key in plain.manifest)).toBe(false);
+        const problems = (extra: Record<string, unknown>) => {
+            const read = manifestOf('tool', 'open_cr', toolFiles('open_cr', '1.0.0', extra));
+            return 'problems' in read ? read.problems : [];
+        };
+        expect(problems({ approval: 'person' })).toEqual(['approval is for a tool that writes (effect "write")']);
+        expect(problems({ effect: 'write', approval: 'always' })).toEqual(['approval must be "person"']);
+        expect(problems({ connections: ['github'], github: { issues: 'write' } })).toEqual(['a tool with connections needs network (the hosts it reaches)']);
+        expect(problems({ connections: ['github'], network: ['api.github.com'] })).toEqual(['a tool with the connection github needs github (the permissions of its token)']);
+        expect(problems({ connections: ['slack'], network: ['x'] })).toEqual(['connections must be a list of github, memory']);
+        expect(problems({ connections: ['memory', 'memory'], network: ['x'] })).toEqual(['connections must be a list of github, memory']);
+        expect(problems({ github: { issues: 'write' } })).toEqual(['github is for a tool with the connection github']);
+        expect(problems({ connections: ['github'], network: ['x'], github: { issues: 'admin' } })).toEqual(['github must name its permissions, each "read" or "write"']);
+        expect(problems({ project: 'yes', display: 'page' })).toEqual(['project must be true', 'display must be "card"']);
+    });
+
     it('the digest is of the files, whatever their order', () => {
         const files = toolFiles();
         expect(digestOf([...files].reverse())).toBe(digestOf(files));

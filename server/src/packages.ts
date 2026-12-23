@@ -50,7 +50,22 @@ export type ToolManifest = {
     network: string[];
     config: ConfigField[];
     timeoutSeconds: number;
+    /** Runner #36: in an agent chat, a person approves each call before it runs (a tool that writes only). */
+    approval?: 'person';
+    /** Runner #36: the connections of the tenant it works with (RUNNER_TOOL_CONNECTIONS); never a private key. */
+    connections?: ToolConnection[];
+    /** Runner #36: with `connections: ["github"]`, the permissions of its token (limited to the repository of the project). */
+    github?: Record<string, 'read' | 'write'>;
+    /** Runner #36: it gets the configuration of the project of its chat or run (RUNNER_PROJECT). */
+    project?: true;
+    /** Runner #36: its output shown in the chat too, as a card (`tool-result`). */
+    display?: 'card';
 };
+
+/** Runner #36: the connections of a tenant a tool may work with. */
+export const TOOL_CONNECTIONS = ['github', 'memory'] as const;
+export type ToolConnection = (typeof TOOL_CONNECTIONS)[number];
+const GITHUB_PERMISSION = /^[a-z][a-z_]{0,49}$/;
 
 export type AgentCommand = { name: string; summary: string; instruction: string; inputSchema: Schema; outputSchema: Schema };
 
@@ -204,7 +219,46 @@ function containerOf(given: Record<string, unknown>, problems: string[]): { conf
     return { config, timeout: timeout as number };
 }
 
-const words = (value: unknown) => Array.isArray(value) && value.length > 0 && value.length <= 20 && value.every((part) => str(part, 1, 500));
+/**
+ * Runner #36: what a tool says of how it works with the tenant: its approval by a person (a tool that writes), the
+ * connections it needs (GitHub with the permissions of its token), the configuration of the project, its card.
+ */
+function toolExtrasOf(given: Record<string, unknown>, problems: string[]): Pick<ToolManifest, 'approval' | 'connections' | 'github' | 'project' | 'display'> {
+    const extras: Pick<ToolManifest, 'approval' | 'connections' | 'github' | 'project' | 'display'> = {};
+    if (given.approval !== undefined) {
+        if (given.approval !== 'person') problems.push('approval must be "person"');
+        else if (given.effect !== 'write') problems.push('approval is for a tool that writes (effect "write")');
+        else extras.approval = 'person';
+    }
+    if (given.connections !== undefined) {
+        const list = given.connections;
+        if (!Array.isArray(list) || !list.length || !list.every((item) => (TOOL_CONNECTIONS as readonly unknown[]).includes(item)) || new Set(list).size !== list.length) {
+            problems.push(`connections must be a list of ${TOOL_CONNECTIONS.join(', ')}`);
+        } else {
+            extras.connections = list as ToolConnection[];
+            if (!Array.isArray(given.network) || !given.network.length) problems.push('a tool with connections needs network (the hosts it reaches)');
+        }
+    }
+    const github = given.github;
+    if (github !== undefined) {
+        const entries = object(github) ? Object.entries(github) : [];
+        if (!entries.length || entries.length > 30 || !entries.every(([name, level]) => GITHUB_PERMISSION.test(name) && (level === 'read' || level === 'write'))) problems.push('github must name its permissions, each "read" or "write"');
+        else extras.github = Object.fromEntries(entries) as Record<string, 'read' | 'write'>;
+    }
+    if (extras.connections?.includes('github') && github === undefined) problems.push('a tool with the connection github needs github (the permissions of its token)');
+    if (github !== undefined && !extras.connections?.includes('github')) problems.push('github is for a tool with the connection github');
+    if (given.project !== undefined) {
+        if (given.project !== true) problems.push('project must be true');
+        else extras.project = true;
+    }
+    if (given.display !== undefined) {
+        if (given.display !== 'card') problems.push('display must be "card"');
+        else extras.display = 'card';
+    }
+    return extras;
+}
+
+const words =(value: unknown) => Array.isArray(value) && value.length > 0 && value.length <= 20 && value.every((part) => str(part, 1, 500));
 const TRIGGER_ID = /^[a-z][a-z0-9_-]{0,39}$/;
 const packageRef = (value: unknown) => typeof value === 'string' && (PACKAGE_NAME.test(value) || FULL_NAME.test(value));
 const whole = (value: unknown, min: number, max: number, fallback: number, where: string, problems: string[]) => {
@@ -339,6 +393,7 @@ export function manifestOf(kind: PackageKind, name: string, files: TarFile[]): {
         schema(given.outputSchema, 'outputSchema');
         if (given.effect !== 'read' && given.effect !== 'write') problems.push('effect must be "read" or "write"');
         const { config, timeout } = containerOf(given, problems);
+        const extras = toolExtrasOf(given, problems);
         if (problems.length) return { problems };
         return {
             manifest: {
@@ -346,7 +401,7 @@ export function manifestOf(kind: PackageKind, name: string, files: TarFile[]): {
                 runtime: given.runtime as ToolRuntime, command: (given.command as string[]).map(String),
                 inputSchema: given.inputSchema as Schema, outputSchema: given.outputSchema as Schema,
                 effect: given.effect as 'read' | 'write', network: ((given.network as string[] | undefined) ?? []).map(String),
-                config, timeoutSeconds: timeout,
+                config, timeoutSeconds: timeout, ...extras,
             },
         };
     }

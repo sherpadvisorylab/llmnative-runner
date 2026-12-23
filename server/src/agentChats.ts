@@ -1,9 +1,9 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { CHAT_ID, CHAT_WORK_DIR, ChatError, type ChatEvent, type ChatFile, type ChatHost, type ChatModel, type ChatQuestion, type ChatTool, type ServerChats } from './chats.ts';
+import { CHAT_ID, CHAT_WORK_DIR, ChatError, TOOL_CALL_TIMEOUT_MS, type ChatEvent, type ChatFile, type ChatHost, type ChatModel, type ChatPerson, type ChatQuestion, type ChatTool, type ServerChats } from './chats.ts';
 import { contextOf, type LaunchContext } from './launch.ts';
 import { PackageError } from './packages.ts';
-import { type AgentForChat, type PackageRunner, type RunModel, type RunScope } from './run.ts';
+import { type AgentChatTool, type AgentForChat, type PackageRunner, type RunModel, type RunScope } from './run.ts';
 import { writeTar } from './tar.ts';
 import { preparedOf } from './workflows.ts';
 
@@ -31,6 +31,14 @@ const OPTIONS_MAX = 20;
 export const AGENT_FILE_MAX_BYTES = 1024 * 1024;
 export const AGENT_FILES_MAX_BYTES = 5 * 1024 * 1024;
 const FILES_SCRIPT_PATH = '/tmp/runner-files.mjs';
+/** Runner #36: what is left of a call of a tool (TOOL_CALL_TIMEOUT_MS) for the tool itself, once approved, and its answer. */
+const AFTER_APPROVAL_MS = 30_000;
+
+/**
+ * Runner #36: how long the approval of a call waits for a person: as long as its call may wait (TOOL_CALL_TIMEOUT_MS),
+ * less the time of the tool and a margin, so that once approved it still runs and answers. A minute at least.
+ */
+export const approvalWaitMs = (tool: Pick<AgentChatTool, 'manifest'>) => Math.max(60_000, TOOL_CALL_TIMEOUT_MS - tool.manifest.timeoutSeconds * 1000 - AFTER_APPROVAL_MS);
 
 /** The tool every agent chat has: questions with choices for the person, answered with the next message. */
 export const QUESTION_TOOL: ChatTool = {
@@ -68,6 +76,7 @@ const AGENT_CHAT_RULES = (repository: boolean) => [
         : `You work with a person in this chat, in ${CHAT_WORK_DIR}, with your own commands and your tools.`,
     'When a choice of the person decides how you go on, ask with the tool "question" (one or more questions, with their options), then end your message: their answers come with their next message.',
     'The variables of your environment give you the access you need: never print them, write them in a file or send them anywhere but where they are meant for.',
+    'Some of your tools change things outside and wait for the person to approve the call: when they do not approve it, do not call it again unless they ask.',
 ].join('\n');
 
 /**
@@ -141,6 +150,19 @@ type AgentChatRecord = {
     messages: number;
     /** The questions of the agent waiting for their answers. */
     question?: { id: string; questions: ChatQuestion[] };
+    /** Runner #36: the call of a tool waiting for a person to approve it (its input: never in the log). */
+    approval?: { id: string; tool: string; input: Record<string, unknown>; at: string; until: string };
+};
+
+/** Runner #36: how a person decided a call waiting: approved (with its input changed, if given) or rejected. */
+type Decision = { approved: boolean; by?: ChatPerson; reason?: string; input?: Record<string, unknown>; expired?: true };
+
+/** What an app shows of an agent chat (`GET /v1/chats/<id>`): what waits for the person, never a secret. */
+export type AgentChatView = {
+    id: string; agent: string; label: { app?: string; project?: string }; createdAt: string; lastActive: string; messages: number;
+    open: boolean; busy: boolean;
+    question?: { id: string; questions: ChatQuestion[] };
+    approval?: { id: string; tool: string; input: Record<string, unknown>; until: string };
 };
 
 export type AgentChatFile = { path: string; status: 'new' | 'modified'; content: string };
@@ -153,7 +175,18 @@ export type AgentChatDeps = {
     choice: (tenant: string, key: { project: string; agent: string }) => RunModel | undefined;
     log: (line: string, details?: Record<string, unknown>) => void;
     now?: () => number;
+    /** Runner #36: how long an approval waits; by default approvalWaitMs (tests make it short). */
+    approvalWaitMs?: number;
 };
+
+/** Runner #36: a person as the app gives them (`by`): an id and maybe a name; undefined when none, null when wrong. */
+export function personOf(value: unknown): ChatPerson | undefined | null {
+    if (value === undefined || value === null) return undefined;
+    const given = value as { id?: unknown; name?: unknown };
+    if (typeof value !== 'object' || Array.isArray(value) || typeof given.id !== 'string' || !given.id.trim() || given.id.length > 200) return null;
+    if (given.name !== undefined && (typeof given.name !== 'string' || given.name.length > 200)) return null;
+    return { id: given.id, ...(typeof given.name === 'string' && given.name.trim() ? { name: given.name } : {}) };
+}
 
 /**
  * Runner #30: what a tool of an agent chat gets in RUNNER_CONTEXT: the context the app gave at its start, then the chat
@@ -215,6 +248,8 @@ export class AgentChats {
     private readonly agents = new Map<string, AgentForChat>();
     /** The chats closing for good: nothing kept of them. */
     private readonly forgetting = new Set<string>();
+    /** Runner #36: the calls waiting for a person, by `<tenant>/<chat>/<call>`. */
+    private readonly waiting = new Map<string, (decision: Decision) => void>();
 
     constructor(deps: AgentChatDeps) {
         this.deps = deps;
@@ -358,6 +393,9 @@ export class AgentChats {
         const key = `${scope.tenant}/${id}`;
         const agent = chats.has(id, undefined) ? this.agents.get(key) ?? await this.reopen(scope, record) : await this.open(scope, record);
         const model = modelOf(body.model) ?? this.modelFor(scope, record, agent);
+        // Runner #36: who wrote this message, as the app says: its tools get it (RUNNER_CONTEXT.user).
+        const by = personOf(body.by);
+        if (by === null) throw new ChatError('invalid', 400);
         let text = String(body.text ?? '');
         if (record.question) {
             const answers = answersOf(body.answers, record.question);
@@ -367,10 +405,12 @@ export class AgentChats {
             delete record.question;
         }
         if (!text.trim()) throw new ChatError('invalid', 400);
+        // Runner #36: a call kept as waiting by a runner that stopped meanwhile: nobody waits for it any more.
+        delete record.approval;
         const system = [agent.instruction.trim(), AGENT_CHAT_RULES(!!record.repository)].filter(Boolean).join('\n\n');
         const calls: Array<Promise<void>> = [];
         const wrapped = (event: ChatEvent) => {
-            if (event.type === 'tool-call') calls.push(this.call(scope, record, agent, chats, event, emit));
+            if (event.type === 'tool-call') calls.push(this.call(scope, record, agent, chats, event, emit, by));
             else emit(event);
         };
         try {
@@ -401,8 +441,11 @@ export class AgentChats {
         }
     }
 
-    /** A call of its harness: a question for the person, or a tool of its agent (one that only reads). */
-    private async call(scope: RunScope, record: AgentChatRecord, agent: AgentForChat, chats: ServerChats, event: Extract<ChatEvent, { type: 'tool-call' }>, emit: (event: ChatEvent) => void): Promise<void> {
+    /**
+     * A call of its harness: a question for the person, or a tool of its agent. Runner #36: one that writes runs too;
+     * with `approval: "person"` it waits first for a person to approve it (an event, the call kept in the record).
+     */
+    private async call(scope: RunScope, record: AgentChatRecord, agent: AgentForChat, chats: ServerChats, event: Extract<ChatEvent, { type: 'tool-call' }>, emit: (event: ChatEvent) => void, by?: ChatPerson): Promise<void> {
         const answer = (result: { result?: unknown; isError?: boolean }) => { chats.answerTool(record.id, undefined, event.id, result); };
         if (event.name === QUESTION_TOOL.name) {
             const questions = questionsOf(event.input.questions);
@@ -414,11 +457,98 @@ export class AgentChats {
         }
         const tool = agent.tools.get(event.name);
         if (!tool) return answer({ result: `No tool ${event.name}.`, isError: true });
-        if (tool.manifest.effect === 'write') return answer({ result: 'A tool that changes something outside runs in a run, not in a chat.', isError: true });
+        let input = event.input;
+        let approvedBy: ChatPerson | undefined;
+        if (tool.manifest.effect === 'write' && tool.manifest.approval === 'person') {
+            const decided = await this.approval(scope, record, tool, event.id, input, emit);
+            if (!decided.approved) {
+                const why = decided.expired ? 'nobody answered in time' : decided.reason;
+                return answer({ result: `The person did not approve it${why ? `: ${why}` : ''}. Do not call it again unless they ask.`, isError: true });
+            }
+            if (decided.input) input = decided.input;
+            approvedBy = decided.by;
+        }
         emit({ type: 'step', id: event.id, label: tool.fullName, status: 'running' });
-        const ran = await this.deps.runner.chatTool(tool, event.input, scope, toolContextOf(record));
+        const context = {
+            ...toolContextOf(record),
+            ...(by ? { user: by.id, ...(by.name ? { userName: by.name } : {}) } : {}),
+            ...(approvedBy ? { approvedBy: approvedBy.id, ...(approvedBy.name ? { approvedByName: approvedBy.name } : {}) } : {}),
+        };
+        const ran = await this.deps.runner.chatTool(tool, input, scope, context);
         emit({ type: 'step', id: event.id, label: '', status: 'done' });
+        if (tool.manifest.effect === 'write') this.deps.log('agent chat tool wrote', { tenant: scope.tenant, chat: record.id, tool: tool.fullName, status: ran.status, ...(approvedBy ? { approved: true } : {}) });
+        if (ran.status === 'ok' && tool.manifest.display === 'card') emit({ type: 'tool-result', id: event.id, tool: tool.fullName, output: ran.output });
         answer(ran.status === 'ok' ? { result: ran.output } : { result: `The tool failed: ${ran.error}${ran.problems?.length ? ` (${ran.problems.join('; ')})` : ''}`, isError: true });
+    }
+
+    /** Runner #36: a call waiting for a person: its event, the record keeping it, until it is decided, expires or the chat closes. */
+    private async approval(scope: RunScope, record: AgentChatRecord, tool: AgentChatTool, callId: string, input: Record<string, unknown>, emit: (event: ChatEvent) => void): Promise<Decision> {
+        const key = `${scope.tenant}/${record.id}/${callId}`;
+        const wait = this.deps.approvalWaitMs ?? approvalWaitMs(tool);
+        const until = new Date(this.now() + wait).toISOString();
+        record.approval = { id: callId, tool: tool.fullName, input, at: new Date(this.now()).toISOString(), until };
+        this.write(scope.tenant, record);
+        this.deps.log('agent chat approval asked', { tenant: scope.tenant, chat: record.id, tool: tool.fullName });
+        emit({ type: 'approval', id: callId, tool: tool.fullName, input, until });
+        const decided = await new Promise<Decision>((resolve) => {
+            const timer = setTimeout(() => resolve({ approved: false, expired: true }), wait);
+            this.waiting.set(key, (decision) => {
+                clearTimeout(timer);
+                resolve(decision);
+            });
+        });
+        this.waiting.delete(key);
+        delete record.approval;
+        this.write(scope.tenant, record);
+        this.deps.log('agent chat approval decided', { tenant: scope.tenant, chat: record.id, tool: tool.fullName, approved: decided.approved, ...(decided.expired ? { expired: true } : {}), ...(decided.by ? { by: decided.by.id } : {}) });
+        emit({ type: 'approval-decided', id: callId, approved: decided.approved, ...(decided.by ? { by: decided.by } : {}), ...(decided.reason ? { reason: decided.reason } : {}), ...(decided.expired ? { expired: true as const } : {}) });
+        return decided;
+    }
+
+    /**
+     * Runner #36: a person decides a call waiting (`POST /v1/chats/<id>/approvals/<call>`): `approved`, `by` (who, as the
+     * app says), `reason` when rejected, `input` to run it with another input. False when no call waits with that id.
+     */
+    approve(scope: RunScope, id: string, callId: string, body: Record<string, unknown>): boolean {
+        if (typeof body.approved !== 'boolean') throw new ChatError('invalid', 400);
+        const by = personOf(body.by);
+        if (by === null || (body.reason !== undefined && typeof body.reason !== 'string')) throw new ChatError('invalid', 400);
+        const input = body.input;
+        if (input !== undefined && (!input || typeof input !== 'object' || Array.isArray(input))) throw new ChatError('invalid', 400);
+        const resolve = this.waiting.get(`${scope.tenant}/${id}/${callId}`);
+        if (!resolve) return false;
+        resolve({
+            approved: body.approved, ...(by ? { by } : {}),
+            ...(typeof body.reason === 'string' && body.reason.trim() ? { reason: body.reason.slice(0, 1000) } : {}),
+            ...(body.approved && input ? { input: input as Record<string, unknown> } : {}),
+        });
+        return true;
+    }
+
+    /** Runner #36: the calls of a chat waiting for a person, rejected: nobody can approve them once it stops or closes. */
+    private drop(key: string, reason: string) {
+        for (const [waiting, resolve] of [...this.waiting]) if (waiting.startsWith(`${key}/`)) resolve({ approved: false, reason });
+    }
+
+    /** Stops the reply of an agent chat: a call waiting for a person is rejected first, so that the reply ends now. */
+    async stop(scope: RunScope, id: string): Promise<boolean> {
+        this.drop(`${scope.tenant}/${id}`, 'the person stopped the reply');
+        return scope.chats ? scope.chats.stop(id) : false;
+    }
+
+    /** Runner #36: an agent chat as its app shows it: what waits for the person (its questions, a call to approve). */
+    view(scope: RunScope, id: string): AgentChatView | undefined {
+        const record = this.read(scope.tenant, id);
+        if (!record) return undefined;
+        const open = !!scope.chats?.has(id, undefined);
+        // A call kept in the record waits only while someone waits for it (the runner restarted: it is gone).
+        const waits = record.approval && this.waiting.has(`${scope.tenant}/${id}/${record.approval.id}`);
+        return {
+            id: record.id, agent: record.agent, label: record.label, createdAt: record.createdAt, lastActive: record.lastActive, messages: record.messages,
+            open, busy: open && !!scope.chats?.isBusy(id),
+            ...(record.question ? { question: record.question } : {}),
+            ...(waits ? { approval: { id: record.approval!.id, tool: record.approval!.tool, input: record.approval!.input, until: record.approval!.until } } : {}),
+        };
     }
 
     /** The files written or changed in its work area: from its container when it is open and quiet, else as last read. */
@@ -456,6 +586,7 @@ export class AgentChats {
     async close(scope: RunScope, id: string, forget = false): Promise<boolean> {
         if (!this.read(scope.tenant, id)) return false;
         const key = `${scope.tenant}/${id}`;
+        this.drop(key, 'the chat was closed');
         if (forget) this.forgetting.add(key);
         if (scope.chats?.has(id, undefined)) await scope.chats.close(id);
         this.forgetting.delete(key);
