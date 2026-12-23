@@ -107,6 +107,26 @@ describe('forwardToRunner', () => {
         expect(GITHUB_ISSUES).toBe('github-issues');
     });
 
+    it('#33: a package by its identity, common or the copy of the tenant', async () => {
+        const fetch = vi.fn(async () => json(200, { result: 'created', removed: true, package: { name: 'software-delivery/developer' } }));
+        const client = new RunnerClient({ url: 'https://runner.test', key: 'rk_platform_x', tenant: 'acme', fetch });
+        const archive = new Uint8Array([1, 2]);
+        await client.registerPackage('agent', 'software-delivery/developer', archive, 'sha256:aa');
+        await client.registerPackage('tool', 'read_sitemap', archive);
+        await client.registerTenantPackage('agent', 'software-delivery/developer', archive);
+        await client.removePackage('agent', 'software-delivery/developer');
+        expect(await client.removeTenantPackage('agent', 'software-delivery/developer')).toBe(true);
+        const calls = fetch.mock.calls.map((call) => { const [url, init] = call as unknown as [string, { method: string; headers: Record<string, string> }]; return [init.method, url, init.headers['x-package-digest'] ?? null]; });
+        expect(calls).toEqual([
+            ['PUT', 'https://runner.test/v1/packages/agent/software-delivery/developer', 'sha256:aa'],
+            ['PUT', 'https://runner.test/v1/packages/tool/read_sitemap', null],
+            ['PUT', 'https://runner.test/v1/tenant/packages/agent/software-delivery/developer', null],
+            ['DELETE', 'https://runner.test/v1/packages/agent/software-delivery/developer', null],
+            ['DELETE', 'https://runner.test/v1/tenant/packages/agent/software-delivery/developer', null],
+        ]);
+        expect((fetch.mock.calls[2] as unknown as [string, { headers: Record<string, string> }])[1].headers['x-runner-tenant']).toBe('acme');
+    });
+
     it('forwards the routes of a person with the key and the person of the host, whatever the browser sent', async () => {
         const fetch = vi.fn(async () => json(200, { ok: true }));
         const request = new Request('https://cms.test/api/runner/v1/complete?x=1', {

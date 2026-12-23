@@ -4,6 +4,25 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [Unreleased]
+
+### Changed
+- A package has an identity of its own, not the app's (runner #33, Playbook #96): its name is `<group>/<name>`, the
+  group chosen by the package (`PUT /v1/packages/<kind>/<group>/<name>`; `/v1/packages/<kind>/<name>` stays and is
+  `<app>/<name>`), its folder `packages/<kind>s/<group>/<name>`. Any app may register or replace it: the apps that use
+  it are kept with it (`installedBy: [{ app, version, at }]`), a version older than the one another app installed is
+  refused (409 `newer-installed`), the log says the version before. `DELETE` takes the app off; the files go when no
+  other app uses it (`DELETE /v1/packages` answers `{ removed, kept }`, 403 `not-installed` replaces `not-owner`).
+  `owner` stays in the catalog, deprecated: the asking app when it uses the package. An index of before is read with
+  its owner as the one app that installed each package: nothing moves and nothing stops.
+
+### Added
+- The copy of a package for a tenant (runner #33): `PUT|DELETE /v1/tenant/packages/<kind>/<group>/<name>` (platform
+  key of an app with `X-Runner-Tenant`), in `tenants/<t>/packages`, with the same identity as the common one: for that
+  tenant it takes its place in runs, agent chats, workflows and the catalog (its tools and agents found there first);
+  another tenant never sees it. Its manifest says `tenant`. Client: `registerTenantPackage`, `removeTenantPackage`;
+  `RunnerPackage.installedBy`, `tenant`.
+
 ## [2.22.0] - 2026-12-22
 
 ### Added

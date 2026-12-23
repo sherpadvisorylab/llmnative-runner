@@ -1,12 +1,14 @@
 // The packages of the runner (2.7, runner #4, phase R1 of the runner by packages): what it can do, received from the
-// apps that own it. The runner is born empty; an app registers its sub agents and tools here, one version each, and
-// every tenant switches on those it wants. Agents and tools know nothing of an app's data: they get it in their input
+// apps. The runner is born empty; an app registers sub agents, tools and workflows here, one version each, and every
+// tenant switches on those it wants. Runner #33: a package has an identity of its own (`<group>/<name>`), not the app's:
+// more apps can install the same one, the apps that use it are kept with it, and a tenant can have its own copy. Agents and tools know nothing of an app's data: they get it in their input
 // and give back an output the app applies.
 //
-//   DATA_DIR/packages/index.json                      kind, name, owner, version, digest of each package
-//   DATA_DIR/packages/<agents|tools>/<owner>/<name>/  its files: agentico.json (the manifest) and the rest
+//   DATA_DIR/packages/index.json                      kind, name, version, digest, installedBy of each package
+//   DATA_DIR/packages/<agents|tools|workflows>/<group>/<name>/  its files: agentico.json (the manifest) and the rest
+//   DATA_DIR/tenants/<t>/packages/                    runner #33: the copies of the tenant, with the same layout
 //   DATA_DIR/tenants/<t>/packages.json                the packages active for the tenant (a copy of what Agentico keeps)
-//   DATA_DIR/tenants/<t>/config/<owner>/<name>.json   the configuration of a tool for the tenant (0600)
+//   DATA_DIR/tenants/<t>/config/<group>/<name>.json   the configuration of a tool for the tenant (0600)
 //
 // A package is replaced at once: written in a folder of the same volume, checked, then renamed over the old one. A run
 // reads what it needs of its package when it starts, so a package replaced while it runs does not change it.
@@ -22,9 +24,9 @@ import { readTar, TarError, type TarFile } from './tar.ts';
 
 export const PACKAGE_KINDS = ['agent', 'tool', 'workflow'] as const;
 export type PackageKind = (typeof PACKAGE_KINDS)[number];
-/** The name of a package, unique for its owner. */
+/** The name of a package, unique in its group. */
 export const PACKAGE_NAME = /^[a-z][a-z0-9_-]{0,62}$/;
-/** The full name: `<owner>/<name>` (the owner is the app of the platform key that registered it). */
+/** The identity: `<group>/<name>` (runner #33: the group is the package's; before it was the app that registered it). */
 export const FULL_NAME = /^([a-z0-9][a-z0-9-]{0,62})\/([a-z][a-z0-9_-]{0,62})$/;
 export const PACKAGE_MAX_BYTES = 20 * 1024 * 1024;
 export const PACKAGE_MAX_UNPACKED = 100 * 1024 * 1024;
@@ -134,15 +136,23 @@ export type WorkflowManifest = {
 
 export type Manifest = ToolManifest | AgentManifest | WorkflowManifest;
 
+/** Runner #33: an app that uses a package, with the version it registered and when. */
+export type Installation = { app: string; version: string; at: string };
+
 export type PackageRecord = {
     kind: PackageKind;
-    /** `<owner>/<name>`. */
+    /** Runner #33: its identity, `<group>/<name>` (before: `<owner>/<name>`, the app that registered it). */
     name: string;
-    owner: string;
     version: string;
     digest: string;
     size: number;
     registeredAt: string;
+    /** Runner #33: the apps that use it; it goes when none is left. */
+    installedBy: Installation[];
+    /** Runner #33: the tenant whose copy it is; none: common. */
+    tenant?: string;
+    /** Runner #14: built in the runner. */
+    builtIn?: true;
 };
 
 /** As the index keeps it: the manifest checked and completed (defaults filled in), as runs read it. */
@@ -405,40 +415,119 @@ function readFolder(root: string, base = ''): TarFile[] {
     return files;
 }
 
-/** The packages of the runner, every owner. */
+/** Runner #33: the order of two versions (SemVer, the pre-release before its release): < 0, 0, > 0. */
+export function compareVersions(left: string, right: string): number {
+    const parse = (version: string) => {
+        const [core = '', pre] = version.split('+')[0]!.split(/-(.*)/s);
+        return { parts: core.split('.').map((part) => Number(part) || 0), pre };
+    };
+    const a = parse(left);
+    const b = parse(right);
+    for (let index = 0; index < 3; index++) {
+        const difference = (a.parts[index] ?? 0) - (b.parts[index] ?? 0);
+        if (difference) return difference;
+    }
+    if (a.pre === b.pre) return 0;
+    if (a.pre === undefined) return 1;
+    if (b.pre === undefined) return -1;
+    return a.pre < b.pre ? -1 : 1;
+}
+
+/** Runner #33: the group of an identity `<group>/<name>`, the one a name without `/` in its manifest belongs to. */
+export const groupOf = (fullName: string): string => fullName.split('/')[0] ?? '';
+
+/** Runner #33: the app a package is shown as of to `app`: itself when it installed it, else the first that did. */
+export function ownerFor(record: StoredPackage, app?: string): string {
+    if (record.builtIn) return BUILT_IN_OWNER;
+    if (app && record.installedBy.some((item) => item.app === app)) return app;
+    return record.installedBy[0]?.app ?? groupOf(record.name);
+}
+
+/** The packages of one scope: the common ones, or those of a tenant (runner #33). */
+type Scope = { root: string; records: StoredPackage[] };
+
+/** What registering gave: created, replaced, or the same files as before. */
+export type Registered = { result: 'created' | 'replaced' | 'unchanged'; record: StoredPackage; previous?: string };
+
+/** What taking an app off a package gave: its files deleted (no other app uses it), or kept for the others. */
+export type Removed = { kind: PackageKind; name: string; tenant?: string; deleted: boolean };
+
+/**
+ * The packages of the runner. Runner #33: a package has an identity of its own, `<group>/<name>`, not the app that
+ * registered it; the apps that use it (`installedBy`) are kept with it. The copy of a tenant has the same identity and,
+ * for that tenant, takes the place of the common one.
+ */
 export class PackageStore {
-    private readonly root: string;
+    private readonly dataDir: string;
     private readonly now: () => number;
-    private records: StoredPackage[];
+    private readonly common: Scope;
+    private readonly tenants = new Map<string, Scope>();
     /** Runner #14: the packages built in the runner (its agent of the workflows `github-issues`): in no catalog. */
     private readonly builtIns: Array<{ record: StoredPackage; files: TarFile[] }>;
 
     constructor(dataDir: string, now: () => number = () => Date.now(), builtIns: Array<{ record: StoredPackage; files: TarFile[] }> = []) {
-        this.root = join(dataDir, 'packages');
+        this.dataDir = dataDir;
         this.now = now;
         this.builtIns = builtIns;
-        mkdirSync(this.root, { recursive: true, mode: 0o700 });
+        this.common = this.open(join(dataDir, 'packages'));
+    }
+
+    private open(root: string): Scope {
+        mkdirSync(root, { recursive: true, mode: 0o700 });
         // What a stop in the middle of a registration left: never visible, thrown away.
-        for (const leftover of ['.tmp', '.old']) rmSync(join(this.root, leftover), { recursive: true, force: true });
+        for (const leftover of ['.tmp', '.old']) rmSync(join(root, leftover), { recursive: true, force: true });
+        let records: Array<StoredPackage & { owner?: string }> = [];
         try {
-            const index = join(this.root, 'index.json');
-            this.records = existsSync(index) ? (JSON.parse(readFileSync(index, 'utf8')) as { packages: StoredPackage[] }).packages ?? [] : [];
+            const index = join(root, 'index.json');
+            records = existsSync(index) ? (JSON.parse(readFileSync(index, 'utf8')) as { packages: Array<StoredPackage & { owner?: string }> }).packages ?? [] : [];
         } catch {
-            this.records = [];
+            records = [];
         }
+        // Runner #33: an index of before has the app as `owner`: it becomes the one app that installed the package.
+        return {
+            root,
+            records: records.map(({ owner, ...record }) => ({
+                ...record,
+                installedBy: Array.isArray(record.installedBy) ? record.installedBy : owner ? [{ app: owner, version: record.version, at: record.registeredAt }] : [],
+            })),
+        };
     }
 
-    private dir(kind: PackageKind, fullName: string) {
-        const [owner, name] = fullName.split('/');
-        return join(this.root, folderOf(kind), owner, name);
+    /** The scope of a tenant, read once; `create` makes its folder (a tenant with no package of its own has none). */
+    private scope(tenant?: string, create = false): Scope | undefined {
+        if (!tenant) return this.common;
+        const known = this.tenants.get(tenant);
+        if (known) return known;
+        const root = join(this.dataDir, 'tenants', tenant, 'packages');
+        if (!create && !existsSync(root)) return undefined;
+        const scope = this.open(root);
+        this.tenants.set(tenant, scope);
+        return scope;
     }
 
-    private save() {
-        writeJson(join(this.root, 'index.json'), { packages: this.records });
+    /** The tenants that have packages of their own. */
+    private tenantIds(): string[] {
+        const dir = join(this.dataDir, 'tenants');
+        if (!existsSync(dir)) return [];
+        return readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isDirectory() && existsSync(join(dir, entry.name, 'packages'))).map((entry) => entry.name).sort();
     }
 
-    record(kind: PackageKind, fullName: string): StoredPackage | undefined {
-        return this.records.find((item) => item.kind === kind && item.name === fullName) ?? this.builtIn(kind, fullName)?.record;
+    private dir(scope: Scope, kind: PackageKind, fullName: string) {
+        const [group, name] = fullName.split('/');
+        return join(scope.root, folderOf(kind), group!, name!);
+    }
+
+    private save(scope: Scope) {
+        writeJson(join(scope.root, 'index.json'), { packages: scope.records });
+    }
+
+    private find(scope: Scope | undefined, kind: PackageKind, fullName: string) {
+        return scope?.records.find((item) => item.kind === kind && item.name === fullName);
+    }
+
+    /** The package of an identity: the tenant's copy first, then the common one (runner #33), then a built-in one. */
+    record(kind: PackageKind, fullName: string, tenant?: string): StoredPackage | undefined {
+        return (tenant ? this.find(this.scope(tenant), kind, fullName) : undefined) ?? this.find(this.common, kind, fullName) ?? this.builtIn(kind, fullName)?.record;
     }
 
     private builtIn(kind: PackageKind, fullName: string) {
@@ -450,13 +539,18 @@ export class PackageStore {
         return !!this.builtIn(kind, fullName);
     }
 
-    /** Registers or replaces a package of `owner`: created, replaced, or the same as before (nothing written). */
-    register(owner: string, kind: PackageKind, name: string, archive: Buffer, declared?: string): { result: 'created' | 'replaced' | 'unchanged'; record: StoredPackage } {
-        if (!PACKAGE_NAME.test(name)) throw new PackageError('invalid name', 400);
+    /**
+     * Registers or replaces the package `fullName` (`<group>/<name>`) for `app`, common or of `tenant`. Runner #33: any
+     * app may, and is added to `installedBy`; a version older than the one another app installed is refused. A name
+     * without a group is `<app>/<name>`, as before.
+     */
+    register(app: string, kind: PackageKind, given: string, archive: Buffer, declared?: string, tenant?: string): Registered {
+        const fullName = PackageStore.toolName(app, given);
+        const [group, name] = fullName.split('/');
+        if (!name || !PACKAGE_NAME.test(name)) throw new PackageError('invalid name', 400);
+        if (!FULL_NAME.test(fullName)) throw new PackageError('invalid group', 400);
         // Runner #14: what is built in the runner is the runner's.
-        if (owner === BUILT_IN_OWNER) throw new PackageError('invalid owner', 400);
-        const fullName = `${owner}/${name}`;
-        if (!FULL_NAME.test(fullName)) throw new PackageError('invalid owner', 400);
+        if (group === BUILT_IN_OWNER || app === BUILT_IN_OWNER || this.isBuiltIn(kind, fullName)) throw new PackageError('invalid owner', 400);
         if (archive.length > PACKAGE_MAX_BYTES) throw new PackageError('too large', 413);
         let files: TarFile[];
         try {
@@ -469,89 +563,149 @@ export class PackageStore {
         if (declared && declared.replace(/^sha256:/, '') !== digest.replace(/^sha256:/, '')) throw new PackageError('digest mismatch', 422, [`the digest of the files is ${digest}`]);
         const checked = manifestOf(kind, name, files);
         if ('problems' in checked) throw new PackageError('invalid manifest', 422, checked.problems);
-        const existing = this.record(kind, fullName);
-        if (existing && existing.digest === digest) return { result: 'unchanged', record: existing };
+        // The copy of a tenant says so in its manifest, as a workflow of one tenant did before (CR-078 of Agentico).
+        const manifest = (tenant ? { ...checked.manifest, tenant } : checked.manifest) as Manifest;
+        const scope = this.scope(tenant, true)!;
+        const existing = this.find(scope, kind, fullName);
+        const at = new Date(this.now()).toISOString();
+        const others = existing?.installedBy.filter((item) => item.app !== app) ?? [];
+        const installedBy = [...others, { app, version: manifest.version, at }];
+        if (existing && existing.digest === digest) {
+            const updated = { ...existing, installedBy };
+            scope.records = scope.records.map((item) => (item === existing ? updated : item));
+            this.save(scope);
+            return { result: 'unchanged', record: updated };
+        }
+        if (existing && others.length && compareVersions(manifest.version, existing.version) < 0) {
+            throw new PackageError('newer-installed', 409, [`${existing.version} is installed by ${others.map((item) => item.app).join(', ')}`]);
+        }
         // Written aside, then put in place with one rename: a half package is never seen.
-        const temporary = join(this.root, '.tmp', randomBytes(8).toString('hex'));
+        const temporary = join(scope.root, '.tmp', randomBytes(8).toString('hex'));
         for (const file of files) {
             const target = join(temporary, ...file.path.split('/'));
             mkdirSync(dirname(target), { recursive: true });
             writeFileSync(target, file.data);
         }
-        const target = this.dir(kind, fullName);
+        const target = this.dir(scope, kind, fullName);
         mkdirSync(dirname(target), { recursive: true });
         if (existsSync(target)) {
-            const old = join(this.root, '.old', randomBytes(8).toString('hex'));
+            const old = join(scope.root, '.old', randomBytes(8).toString('hex'));
             mkdirSync(dirname(old), { recursive: true });
             renameSync(target, old);
             renameSync(temporary, target);
             rmSync(old, { recursive: true, force: true });
         } else renameSync(temporary, target);
         const record: StoredPackage = {
-            kind, name: fullName, owner, version: checked.manifest.version, digest,
-            size: files.reduce((sum, file) => sum + file.data.length, 0), registeredAt: new Date(this.now()).toISOString(),
-            manifest: checked.manifest,
+            kind, name: fullName, version: manifest.version, digest,
+            size: files.reduce((sum, file) => sum + file.data.length, 0), registeredAt: at, installedBy,
+            ...(tenant ? { tenant } : {}),
+            manifest,
         };
-        this.records = [...this.records.filter((item) => item !== existing), record];
-        this.save();
-        return { result: existing ? 'replaced' : 'created', record };
+        scope.records = [...scope.records.filter((item) => item !== existing), record];
+        this.save(scope);
+        return { result: existing ? 'replaced' : 'created', record, ...(existing ? { previous: existing.version } : {}) };
     }
 
-    /** Takes a package of `owner` away; false when there is none. */
-    remove(owner: string, kind: PackageKind, name: string): boolean {
-        const fullName = `${owner}/${name}`;
-        const existing = this.record(kind, fullName);
-        if (!existing) return false;
-        rmSync(this.dir(kind, fullName), { recursive: true, force: true });
-        this.records = this.records.filter((item) => item !== existing);
-        this.save();
-        return true;
+    private takeOff(scope: Scope, record: StoredPackage, app: string, tenant?: string): Removed {
+        const installedBy = record.installedBy.filter((item) => item.app !== app);
+        const deleted = !installedBy.length;
+        if (deleted) {
+            rmSync(this.dir(scope, record.kind, record.name), { recursive: true, force: true });
+            scope.records = scope.records.filter((item) => item !== record);
+        } else scope.records = scope.records.map((item) => (item === record ? { ...record, installedBy } : item));
+        return { kind: record.kind, name: record.name, ...(tenant ? { tenant } : {}), deleted };
     }
 
-    /** Takes every package of `owner` away (an app that disconnects the runner); the ones removed. */
-    removeAll(owner: string): StoredPackage[] {
-        const removed = this.records.filter((item) => item.owner === owner);
-        for (const record of removed) rmSync(this.dir(record.kind, record.name), { recursive: true, force: true });
-        this.records = this.records.filter((item) => item.owner !== owner);
-        if (removed.length) this.save();
+    /**
+     * Takes `app` off a package (runner #33): its files go only when no other app uses it. `none`: there is no such
+     * package; `not-installed`: `app` does not use it.
+     */
+    remove(app: string, kind: PackageKind, given: string, tenant?: string): Removed | 'none' | 'not-installed' {
+        const fullName = PackageStore.toolName(app, given);
+        const scope = this.scope(tenant);
+        const existing = this.find(scope, kind, fullName);
+        if (!scope || !existing) return 'none';
+        if (!existing.installedBy.some((item) => item.app === app)) return 'not-installed';
+        const removed = this.takeOff(scope, existing, app, tenant);
+        this.save(scope);
         return removed;
     }
 
-    /** The tool an agent names: `<name>` of its own owner, or `<owner>/<name>`. */
-    static toolName(agentOwner: string, tool: string): string {
-        return tool.includes('/') ? tool : `${agentOwner}/${tool}`;
+    /** Takes `app` off every package it uses, common and of every tenant (an app that disconnects the runner). */
+    removeAll(app: string): Removed[] {
+        const removed: Removed[] = [];
+        for (const tenant of [undefined, ...this.tenantIds()]) {
+            const scope = this.scope(tenant)!;
+            const mine = scope.records.filter((item) => item.installedBy.some((entry) => entry.app === app));
+            for (const record of mine) removed.push(this.takeOff(scope, record, app, tenant));
+            if (mine.length) this.save(scope);
+        }
+        return removed;
     }
 
-    /** The catalog: every package of every owner, with its manifest and whether it can run. */
-    list(): PackageView[] {
-        return this.records.map((record) => {
-            const { manifest } = record;
-            if (!existsSync(join(this.dir(record.kind, record.name), MANIFEST))) return { ...record, status: 'broken' as const, problem: 'files missing' };
-            const missing = manifest.kind === 'agent' ? manifest.tools.map((tool) => PackageStore.toolName(record.owner, tool)).filter((tool) => !this.record('tool', tool)) : [];
-            if (manifest.kind === 'workflow') {
-                const agents = manifest.agents.map((agent) => PackageStore.toolName(record.owner, agent)).filter((agent) => !this.record('agent', agent));
-                const tools = manifest.tools.map((tool) => PackageStore.toolName(record.owner, tool)).filter((tool) => !this.record('tool', tool));
-                const problem = [agents.length ? `agents missing: ${agents.join(', ')}` : '', tools.length ? `tools missing: ${tools.join(', ')}` : ''].filter(Boolean).join('; ');
-                return { ...record, ...(problem ? { status: 'broken' as const, problem } : { status: 'ready' as const }) };
-            }
-            return { ...record, ...(missing.length ? { status: 'broken' as const, problem: `tools missing: ${missing.join(', ')}` } : { status: 'ready' as const }) };
-        });
+    /** The tool an agent names: `<name>` of its own group, or `<group>/<name>`. */
+    static toolName(group: string, tool: string): string {
+        return tool.includes('/') ? tool : `${group}/${tool}`;
     }
 
-    view(kind: PackageKind, fullName: string): PackageView | undefined {
+    private viewOf(scope: Scope, record: StoredPackage, tenant?: string): PackageView {
+        const { manifest } = record;
+        const group = groupOf(record.name);
+        const has = (kind: PackageKind, name: string) => !!this.record(kind, name, tenant);
+        if (!existsSync(join(this.dir(scope, record.kind, record.name), MANIFEST))) return { ...record, status: 'broken' as const, problem: 'files missing' };
+        const missing = manifest.kind === 'agent' ? manifest.tools.map((tool) => PackageStore.toolName(group, tool)).filter((tool) => !has('tool', tool)) : [];
+        if (manifest.kind === 'workflow') {
+            const agents = manifest.agents.map((agent) => PackageStore.toolName(group, agent)).filter((agent) => !has('agent', agent));
+            const tools = manifest.tools.map((tool) => PackageStore.toolName(group, tool)).filter((tool) => !has('tool', tool));
+            const problem = [agents.length ? `agents missing: ${agents.join(', ')}` : '', tools.length ? `tools missing: ${tools.join(', ')}` : ''].filter(Boolean).join('; ');
+            return { ...record, ...(problem ? { status: 'broken' as const, problem } : { status: 'ready' as const }) };
+        }
+        return { ...record, ...(missing.length ? { status: 'broken' as const, problem: `tools missing: ${missing.join(', ')}` } : { status: 'ready' as const }) };
+    }
+
+    /**
+     * The catalog, with each manifest and whether it can run. Without a tenant: the common packages. With one
+     * (runner #33): its own, then the common ones it has no copy of.
+     */
+    list(tenant?: string): PackageView[] {
+        const own = tenant ? this.scope(tenant) : undefined;
+        const mine = own ? own.records.map((record) => this.viewOf(own, record, tenant)) : [];
+        const common = this.common.records.filter((record) => !mine.some((item) => item.kind === record.kind && item.name === record.name)).map((record) => this.viewOf(this.common, record, tenant));
+        return [...mine, ...common];
+    }
+
+    /** Runner #33: every package, the common ones and those of every tenant (for the platform). */
+    listAll(): PackageView[] {
+        return [
+            ...this.common.records.map((record) => this.viewOf(this.common, record)),
+            ...this.tenantIds().flatMap((tenant) => {
+                const scope = this.scope(tenant)!;
+                return scope.records.map((record) => this.viewOf(scope, record, tenant));
+            }),
+        ];
+    }
+
+    view(kind: PackageKind, fullName: string, tenant?: string): PackageView | undefined {
         const built = this.builtIn(kind, fullName);
         if (built) return { ...built.record, status: 'ready' };
-        return this.list().find((item) => item.kind === kind && item.name === fullName);
+        const own = tenant ? this.scope(tenant) : undefined;
+        const record = this.find(own, kind, fullName);
+        if (own && record) return this.viewOf(own, record, tenant);
+        const common = this.find(this.common, kind, fullName);
+        return common ? this.viewOf(this.common, common, tenant) : undefined;
     }
 
     /** A package as a run takes it, read now: replacing it later does not change this run. */
-    snapshot(kind: PackageKind, fullName: string): PackageSnapshot | undefined {
+    snapshot(kind: PackageKind, fullName: string, tenant?: string): PackageSnapshot | undefined {
         const built = this.builtIn(kind, fullName);
         if (built) return { record: built.record, manifest: built.record.manifest, files: built.files };
-        const record = this.record(kind, fullName);
+        const own = tenant ? this.scope(tenant) : undefined;
+        const found = this.find(own, kind, fullName);
+        const scope = own && found ? own : this.common;
+        const record = found ?? this.find(this.common, kind, fullName);
         if (!record) return undefined;
         try {
-            return { record, manifest: record.manifest, files: readFolder(this.dir(kind, fullName)) };
+            return { record, manifest: record.manifest, files: readFolder(this.dir(scope, kind, fullName)) };
         } catch {
             return undefined;
         }

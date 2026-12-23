@@ -83,7 +83,7 @@ describe('a package of the type github-issues', () => {
 describe('the built-in agent', () => {
     it('is a harness agent of the workflows only, with the command turn, the version of the runner', () => {
         const [agent] = builtInPackages('2.19.0');
-        expect(agent!.record).toMatchObject({ kind: 'agent', name: 'runner/github-issues-agent', owner: 'runner', version: '2.19.0', manifest: { execution: 'harness', chat: false, tools: [] } });
+        expect(agent!.record).toMatchObject({ kind: 'agent', name: 'runner/github-issues-agent', builtIn: true, installedBy: [], version: '2.19.0', manifest: { execution: 'harness', chat: false, tools: [] } });
         const checked = manifestOf('agent', 'github-issues-agent', agent!.files);
         expect(checked).toEqual({ manifest: agent!.record.manifest });
         expect(agent!.files.find((file) => file.path === 'turn.md')!.data.toString()).toContain('node .playbook/playbook.mjs');

@@ -34,7 +34,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import { dirname, join } from 'node:path';
 import { isAgent, isProject, ModelChoices, tenantDefaultModel, type ChoiceKey } from './choices.ts';
 import { cronMatches, isTimeZone, parseCron, partsIn } from './cron.ts';
-import { FULL_NAME, PackageStore, type ActivePackages, type PackageSnapshot, type TenantPackages, type WorkflowManifest, type WorkflowRules, type WorkflowTrigger } from './packages.ts';
+import { FULL_NAME, PackageStore, groupOf, type ActivePackages, type PackageSnapshot, type TenantPackages, type WorkflowManifest, type WorkflowRules, type WorkflowTrigger } from './packages.ts';
 import { GITHUB_ISSUES_CONTRACTS, GITHUB_ISSUES_WEBHOOK, isGitHubIssues } from './githubIssues.ts';
 import type { ConnectionName, ConnectionView, TenantConnections } from './connections.ts';
 import { runModelsOf, type PackageRunner, type PreparedContainer, type RunModel, type RunResult, type RunScope } from './run.ts';
@@ -404,23 +404,24 @@ export class Workflows {
 
     // ── activation ────────────────────────────────────────────────────────────────────────────────────────
 
-    private snapshot(workflow: string): Snapshot | undefined {
-        const snapshot = this.deps.store.snapshot('workflow', workflow);
+    /** Runner #33: the tenant's copy of a workflow first, then the common one. */
+    private snapshot(tenant: string, workflow: string): Snapshot | undefined {
+        const snapshot = this.deps.store.snapshot('workflow', workflow, tenant);
         return snapshot?.manifest.kind === 'workflow' ? snapshot as Snapshot : undefined;
     }
 
     private agentName(snapshot: Snapshot, agent: string): string | undefined {
-        const owner = snapshot.record.owner;
-        const full = PackageStore.toolName(owner, agent);
-        return snapshot.manifest.agents.map((item) => PackageStore.toolName(owner, item)).find((item) => item === full);
+        const group = groupOf(snapshot.record.name);
+        const full = PackageStore.toolName(group, agent);
+        return snapshot.manifest.agents.map((item) => PackageStore.toolName(group, item)).find((item) => item === full);
     }
 
     /** What a tenant misses to switch on the workflows of `active`: their agents, tools and configuration. */
     problems(tenant: string, active: ActivePackages): string[] {
         const problems: string[] = [];
         for (const workflow of active.workflows) {
-            const view = this.deps.store.view('workflow', workflow);
-            const snapshot = this.snapshot(workflow);
+            const view = this.deps.store.view('workflow', workflow, tenant);
+            const snapshot = this.snapshot(tenant, workflow);
             if (!view || !snapshot) {
                 problems.push(`${workflow}: no workflow`);
                 continue;
@@ -430,21 +431,21 @@ export class Workflows {
                 continue;
             }
             if (view.status === 'broken') problems.push(`${workflow}: ${view.problem ?? 'broken'}`);
-            const owner = snapshot.record.owner;
+            const group = groupOf(snapshot.record.name);
             // Runner #14: a workflow `github-issues` works with the GitHub App of the tenant.
             if (isGitHubIssues(snapshot.manifest)) {
                 const github = this.deps.connections.view(tenant, 'github');
                 if (!github.complete) problems.push(`${workflow}: connection github missing: ${github.missing.join(', ')}`);
             }
-            for (const agent of snapshot.manifest.agents.map((item) => PackageStore.toolName(owner, item))) {
+            for (const agent of snapshot.manifest.agents.map((item) => PackageStore.toolName(group, item))) {
                 if (this.deps.store.isBuiltIn('agent', agent)) continue;
                 if (!active.agents.includes(agent)) problems.push(`${workflow}: agent ${agent} not active`);
-                const manifest = this.deps.store.record('agent', agent)?.manifest;
-                if (manifest?.kind === 'agent') for (const tool of manifest.tools.map((item) => PackageStore.toolName(this.deps.store.record('agent', agent)!.owner, item))) {
+                const manifest = this.deps.store.record('agent', agent, tenant)?.manifest;
+                if (manifest?.kind === 'agent') for (const tool of manifest.tools.map((item) => PackageStore.toolName(groupOf(agent), item))) {
                     if (!active.tools.includes(tool)) problems.push(`${workflow}: tool ${tool} of ${agent} not active`);
                 }
             }
-            for (const tool of snapshot.manifest.tools.map((item) => PackageStore.toolName(owner, item))) if (!active.tools.includes(tool)) problems.push(`${workflow}: tool ${tool} not active`);
+            for (const tool of snapshot.manifest.tools.map((item) => PackageStore.toolName(group, item))) if (!active.tools.includes(tool)) problems.push(`${workflow}: tool ${tool} not active`);
             const config = this.deps.tenants.config(tenant, workflow);
             const missing = snapshot.manifest.config.filter((field) => field.required && !(field.name in config)).map((field) => field.name);
             if (missing.length) problems.push(`${workflow}: config missing: ${missing.join(', ')}`);
@@ -458,7 +459,7 @@ export class Workflows {
         let added = false;
         let github = false;
         for (const workflow of this.deps.tenants.active(tenant).workflows) {
-            const snapshot = this.snapshot(workflow);
+            const snapshot = this.snapshot(tenant, workflow);
             // Runner #14: a workflow `github-issues` has the address of the GitHub App of its tenant.
             if (snapshot && isGitHubIssues(snapshot.manifest)) {
                 github = true;
@@ -522,7 +523,7 @@ export class Workflows {
 
     private activeSnapshot(tenant: string, workflow: string): Snapshot {
         if (!FULL_NAME.test(workflow)) throw new WorkflowError('no-package', 404);
-        const snapshot = this.snapshot(workflow);
+        const snapshot = this.snapshot(tenant, workflow);
         if (!snapshot || !this.sees(tenant, snapshot)) throw new WorkflowError('no-package', 404);
         if (!this.deps.tenants.isActive(tenant, 'workflow', workflow)) throw new WorkflowError('not-active', 409);
         return snapshot;
@@ -560,7 +561,7 @@ export class Workflows {
 
     view(tenant: string, workflow: string): WorkflowView {
         if (!FULL_NAME.test(workflow)) throw new WorkflowError('no-package', 404);
-        const snapshot = this.snapshot(workflow);
+        const snapshot = this.snapshot(tenant, workflow);
         if (!snapshot || !this.sees(tenant, snapshot)) throw new WorkflowError('no-package', 404);
         const active = this.deps.tenants.isActive(tenant, 'workflow', workflow);
         const { manifest } = snapshot;
@@ -581,7 +582,7 @@ export class Workflows {
     }
 
     list(tenant: string): WorkflowView[] {
-        return this.deps.store.list()
+        return this.deps.store.list(tenant)
             .filter((item) => item.kind === 'workflow' && (!(item.manifest as WorkflowManifest).tenant || (item.manifest as WorkflowManifest).tenant === tenant))
             .map((item) => this.view(tenant, item.name));
     }
@@ -691,7 +692,7 @@ export class Workflows {
             if (github) return this.githubWebhook(github.tenant, request);
         }
         if (!hook || !this.deps.tenantIds().includes(hook.tenant) || !this.deps.tenants.isActive(hook.tenant, 'workflow', hook.workflow)) return 404;
-        const snapshot = this.snapshot(hook.workflow);
+        const snapshot = this.snapshot(hook.tenant, hook.workflow);
         if (!snapshot?.manifest.triggers.some((trigger) => trigger.id === hook.trigger && trigger.type === 'webhook')) return 404;
         const minute = Math.floor(this.now() / 60_000);
         const used = this.rate.get(hook.tenant);
@@ -732,9 +733,9 @@ export class Workflows {
      */
     private githubWebhook(tenant: string, request: { method: string; headers: Record<string, string>; query: Record<string, string>; body: string }): 202 | 404 | 429 {
         if (!this.deps.tenantIds().includes(tenant)) return 404;
-        const seen = this.deps.store.list()
+        const seen = this.deps.store.list(tenant)
             .filter((view) => view.kind === 'workflow')
-            .map((view) => this.snapshot(view.name))
+            .map((view) => this.snapshot(tenant, view.name))
             .filter((snapshot): snapshot is Snapshot => !!snapshot && isGitHubIssues(snapshot.manifest) && this.sees(tenant, snapshot));
         if (!seen.length) return 404;
         const active = new Set(this.deps.tenants.active(tenant).workflows);
@@ -785,7 +786,7 @@ export class Workflows {
     tick(at = this.now()) {
         for (const tenant of this.deps.tenantIds()) {
             for (const workflow of this.deps.tenants.active(tenant).workflows) {
-                const snapshot = this.snapshot(workflow);
+                const snapshot = this.snapshot(tenant, workflow);
                 if (!snapshot) continue;
                 const set = this.schedulesOf(tenant, workflow);
                 for (const trigger of snapshot.manifest.triggers) {
@@ -1050,7 +1051,7 @@ export class Workflows {
                 ...(options ? { options } : {}),
             }, scope, {
                 writes: hold === false ? 'auto' : 'hold',
-                ...(Array.isArray(hold) ? { holdTools: hold.map((tool) => PackageStore.toolName(snapshot.record.owner, tool)) } : {}),
+                ...(Array.isArray(hold) ? { holdTools: hold.map((tool) => PackageStore.toolName(groupOf(snapshot.record.name), tool)) } : {}),
                 origin,
                 session,
                 ...(prepared ? { prepared } : {}),
@@ -1089,7 +1090,7 @@ export class Workflows {
             return;
         }
         if (step.status !== 'running') return;
-        const snapshot = this.snapshot(step.workflow);
+        const snapshot = this.snapshot(step.tenant, step.workflow);
         const result = record.result ?? { runId: record.runId, status: 'error' as const, error: 'no outcome' };
         if (snapshot?.manifest.rules.approveApply && (result.status === 'ok' || result.status === 'below-threshold')) {
             writeJsonFile(file, { ...step, status: 'awaiting-apply' });
@@ -1121,7 +1122,7 @@ export class Workflows {
     /** `apply` with the outcome of the run (the state `onError` for one that failed), then the claim released; the chain. */
     private async applyStep(step: Step, result: RunResult): Promise<void> {
         const { tenant, workflow } = step;
-        const snapshot = this.snapshot(workflow);
+        const snapshot = this.snapshot(tenant, workflow);
         // 2.11: out of credit is no failure: not counted, `apply` told without `onError`, the object released.
         const noCredit = result.status === 'no-credit';
         const failed = result.status !== 'ok' && result.status !== 'below-threshold' && !noCredit;

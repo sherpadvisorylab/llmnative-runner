@@ -14,7 +14,7 @@ import { CLAUDE_CODE, accountKey } from './providers.ts';
 import { PERMISSIONS, PROJECT_ID, RegistryError, type KeyRecord, type Permission } from './registry.ts';
 import { migrateTenants } from './migrate.ts';
 import { sendWebResponse, toWebRequest } from './modules.ts';
-import { PACKAGE_KINDS, PACKAGE_MAX_BYTES, PackageError, type ConfigField, type PackageKind } from './packages.ts';
+import { PACKAGE_KINDS, PACKAGE_MAX_BYTES, PackageError, ownerFor, type ConfigField, type PackageKind, type PackageView } from './packages.ts';
 import { isConnection } from './connections.ts';
 import { runRequestOf, type RunScope } from './run.ts';
 import { RunError, RunService, type RunEvent } from './runs.ts';
@@ -43,8 +43,10 @@ import type { Runtime } from './runtime.ts';
 //   /v1/accounts…                                        (tenant) accounts of the person, or of the tenant
 //   GET  /v1/models                                      (tenant) what can run now for the person
 //   GET  /v1/packages                                    (any key) 2.7: the packages of every app, with their manifest
-//   PUT|DELETE /v1/packages/<agent|tool|workflow>/<name> (platform of an app) register (a tar in gzip), replace, take away
-//   DELETE /v1/packages                                  (platform of an app) every package of the app (it disconnects)
+//   PUT|DELETE /v1/packages/<agent|tool|workflow>/[<group>/]<name>  (platform of an app) register (a tar in gzip), replace, take
+//                                                        the app off (#33: identity <group>/<name>; without a group <app>/<name>)
+//   DELETE /v1/packages                                  (platform of an app) the app off every package (it disconnects)
+//   PUT|DELETE /v1/tenant/packages/<kind>/<group>/<name> (platform of an app, tenant) #33: the copy of the tenant
 //   GET|PUT /v1/tenant/packages                          (tenant, packages:tenant) the packages switched on for the tenant
 //   GET|PUT /v1/tenant/packages/<tool|workflow>/<owner>/<name>/config  (tenant, packages:tenant) its configuration
 //   GET  /v1/tenant/workflows[/<owner>/<name>]           (tenant, packages:tenant) 2.9: the workflows, their triggers
@@ -602,34 +604,48 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
         throw new HttpError(404, 'not found');
     }
 
-    // 2.7: the packages. The owner of one is the app of the platform key that registers it; only it replaces or
-    // removes it. Every key reads the catalog: an app sees the packages of the others, and its organizations switch on
-    // those they want.
+    // 2.7: the packages. Runner #33: a package has an identity of its own (`<group>/<name>`) and any app may register or
+    // replace it; the apps that use it are kept with it (`installedBy`), and its files go when the last one takes it off.
+    // `/v1/packages/<kind>/<name>` of before is `<app>/<name>`. Every key reads the catalog; `owner`, kept for the apps of
+    // before, is the asking app when it uses the package.
+    const shown = (item: PackageView, app?: string) => ({ ...item, owner: ownerFor(item, app) });
     async function packages(request: IncomingMessage, response: ServerResponse, caller: Caller, parts: string[]) {
-        const [kind, name, more] = parts;
-        // Runner #14: a key of a project does not see the packages of another tenant.
-        if (!kind && request.method === 'GET') return send(response, 200, { packages: runtime.packages.list().filter((item) => caller.kind !== 'project' || !(item.manifest as { tenant?: string }).tenant || (item.manifest as { tenant?: string }).tenant === caller.key.tenant) });
-        if (caller.kind !== 'platform') throw new HttpError(403, 'forbidden');
-        const owner = caller.key.app;
-        if (!owner) throw new HttpError(403, 'no-app');
-        if (!kind && request.method === 'DELETE') {
-            const removed = runtime.packages.removeAll(owner);
-            log('packages removed', { owner, count: removed.length, by: keyName(caller) });
-            return send(response, 200, { removed: removed.map((record) => ({ kind: record.kind, name: record.name })) });
+        const app = caller.kind === 'platform' ? caller.key.app : undefined;
+        if (!parts.length && request.method === 'GET') {
+            // Runner #14: a key of a project does not see the packages of another tenant; runner #33: it sees its copies.
+            const tenant = caller.kind === 'project' ? caller.key.tenant : undefined;
+            const items = tenant ? runtime.packages.list(tenant).filter((item) => !(item.manifest as { tenant?: string }).tenant || (item.manifest as { tenant?: string }).tenant === tenant) : runtime.packages.listAll();
+            return send(response, 200, { packages: items.map((item) => shown(item, app)) });
         }
-        if (!kind || !name || more || !(PACKAGE_KINDS as readonly string[]).includes(kind)) throw new HttpError(404, 'not found');
-        const others = runtime.packages.list().find((item) => item.kind === kind && item.name.endsWith(`/${name}`) && item.owner !== owner);
+        if (caller.kind !== 'platform') throw new HttpError(403, 'forbidden');
+        if (!app) throw new HttpError(403, 'no-app');
+        if (!parts.length && request.method === 'DELETE') {
+            const removed = runtime.packages.removeAll(app);
+            const which = (deleted: boolean) => removed.filter((item) => item.deleted === deleted).map(({ kind, name, tenant }) => ({ kind, name, ...(tenant ? { tenant } : {}) }));
+            log('packages removed', { app, deleted: which(true).length, kept: which(false).length, by: keyName(caller) });
+            return send(response, 200, { removed: which(true), kept: which(false) });
+        }
+        return registration(request, response, caller, app, parts);
+    }
+
+    /** Runner #33: registers or takes off a package for `app`, common or the copy of `tenant`. */
+    async function registration(request: IncomingMessage, response: ServerResponse, caller: Caller, app: string, parts: string[], tenant?: string) {
+        const [kind, first, second, more] = parts;
+        if (!kind || !first || more !== undefined || !(PACKAGE_KINDS as readonly string[]).includes(kind)) throw new HttpError(404, 'not found');
+        const fullName = second ? `${first}/${second}` : `${app}/${first}`;
+        const where = tenant ? { tenant } : {};
         if (request.method === 'PUT') {
             const archive = await readBytes(request, PACKAGE_MAX_BYTES);
-            const done = runtime.packages.register(owner, kind as PackageKind, name, archive, header(request, 'x-package-digest'));
-            if (done.result !== 'unchanged') log('package registered', { owner, kind, package: done.record.name, version: done.record.version, result: done.result, by: keyName(caller) });
-            return send(response, done.result === 'created' ? 201 : 200, { result: done.result, package: runtime.packages.view(kind as PackageKind, done.record.name) });
+            const done = runtime.packages.register(app, kind as PackageKind, fullName, archive, header(request, 'x-package-digest'), tenant);
+            if (done.result !== 'unchanged') log('package registered', { app, kind, package: fullName, ...where, version: done.record.version, ...(done.previous ? { previous: done.previous } : {}), result: done.result, by: keyName(caller) });
+            return send(response, done.result === 'created' ? 201 : 200, { result: done.result, package: shown(runtime.packages.view(kind as PackageKind, fullName, tenant)!, app) });
         }
         if (request.method === 'DELETE') {
-            const removed = runtime.packages.remove(owner, kind as PackageKind, name);
-            if (!removed && others) throw new HttpError(403, 'not-owner');
-            if (removed) log('package removed', { owner, kind, package: `${owner}/${name}`, by: keyName(caller) });
-            return send(response, removed ? 200 : 404, removed ? { removed } : { error: 'not found' });
+            const removed = runtime.packages.remove(app, kind as PackageKind, fullName, tenant);
+            if (removed === 'none') return send(response, 404, { error: 'not found' });
+            if (removed === 'not-installed') throw new HttpError(403, 'not-installed');
+            log('package removed', { app, kind, package: fullName, ...where, deleted: removed.deleted, by: keyName(caller) });
+            return send(response, 200, { removed: true, deleted: removed.deleted });
         }
         throw new HttpError(404, 'not found');
     }
@@ -655,10 +671,15 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 return send(response, 200, active);
             }
         }
-        const [kind, owner, name, what] = parts;
-        if ((kind === 'tool' || kind === 'workflow') && owner && name && what === 'config' && parts.length === 4) {
-            const fullName = `${owner}/${name}`;
-            const view = runtime.packages.view(kind, fullName);
+        // Runner #33: the copy of the tenant of a package, registered by an app.
+        if (parts.length === 3 && (request.method === 'PUT' || request.method === 'DELETE')) {
+            if (caller.kind !== 'platform' || !caller.key.app) throw new HttpError(403, 'no-app');
+            return registration(request, response, caller, caller.key.app, parts, scope.tenant);
+        }
+        const [kind, group, name, what] = parts;
+        if ((kind === 'tool' || kind === 'workflow') && group && name && what === 'config' && parts.length === 4) {
+            const fullName = `${group}/${name}`;
+            const view = runtime.packages.view(kind, fullName, scope.tenant);
             if (!view) throw new HttpError(404, 'no-package');
             const fields = ((view.manifest as { config?: ConfigField[] }).config) ?? [];
             if (request.method === 'PUT') {

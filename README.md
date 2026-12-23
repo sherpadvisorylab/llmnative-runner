@@ -74,12 +74,21 @@ Keys are kept as hashes. A host never puts a key in the browser of its people: i
 The runner is born empty: what it can do in the background it receives as **packages**, sub agents and tools, kept
 on its volume (`/data/packages`), one version each. An app registers its own with its platform key when it connects
 the runner and at each deploy (`client.registerPackage(kind, name, archive, digest)`, a tar in gzip with
-`agentico.json` at its root); it owns them, and disconnecting takes them away (`removeAllPackages`). Every app sees
-every package (`client.packages()`); each organization switches on those it wants (`setTenantPackages`, a copy of
+`agentico.json` at its root); disconnecting takes it off them (`removeAllPackages`). Every app sees every package
+(`client.packages()`); each organization switches on those it wants (`setTenantPackages`, a copy of
 what Agentico keeps) and gives the configuration a tool asks for (`setToolConfig`). Agents and tools know nothing of
 the data of an app: they get it in their input, and their output is what the app applies.
 
-`client.run({ kind, name: '<owner>/<name>', input })` runs one synchronously: a tool in a container of its own
+**2.23: a package has an identity of its own** (runner #33). Its name is `<group>/<name>`, the group chosen by the
+package (`software-delivery/developer`, `designers/bmad`), not by the app: `registerPackage(kind, 'software-delivery/developer', …)`
+(a name alone is `<app>/<name>`, as before). More apps can install the same package: the last files win, the apps that
+use it are kept with it (`installedBy`, with the version each registered), a version older than the one another app
+installed is refused (409 `newer-installed`), and its files go only when the last app takes it off. The copy of an
+organization has the same identity in its tenant (`registerTenantPackage`, `/data/tenants/<t>/packages`): for that
+organization it takes the place of the common one, another never sees it. An index of before is read as it was: each
+package with its app as the one that installed it.
+
+`client.run({ kind, name: '<group>/<name>', input })` runs one synchronously: a tool in a container of its own
 (Node or Python, no network unless it declares it, its limits), an agent `model` as one answer of the model of the
 organization. Settings: `TOOL_IMAGE_NODE`, `TOOL_IMAGE_PYTHON`, `TOOL_MEMORY`, `TOOL_CPUS`, `MAX_TOOLS_PER_TENANT`.
 
@@ -155,7 +164,7 @@ tenant chose for each agent of each project. A workflow object that says whose i
 on that choice, then on the models it carries, then on the default of the tenant (its first provider with a model);
 with none, the run does not start (`no-default`). Changing a model needs no new package.
 
-**2.15: the rules of a workflow for a tenant.** `PUT /v1/tenant/workflows/<owner>/<name>/rules` sets how long a run
+**2.15: the rules of a workflow for a tenant.** `PUT /v1/tenant/workflows/<group>/<name>/rules` sets how long a run
 may last (`runMinutes`, up to `claimMinutes`), the failed runs in a row before `onError` (`failuresToError`) and the runs
 at once in a group (`maxPerGroup`) for the tenant, over the manifest's, from the next run; `null` puts the manifest's
 back. `GET` (and `rules` in the view of the workflow) says those in force and where each comes from.

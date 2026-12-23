@@ -9,7 +9,7 @@ import { CLAUDE_CODE_MODELS, CompletionError, OPENCODE_GO_MODELS, offerOf, type 
 import type { TenantDefaults } from './defaults.ts';
 import type { LaunchContext } from './launch.ts';
 import type { RunOutcome, RunUsage, PaidBy } from './outcome.ts';
-import { PACKAGE_KINDS, PackageError, PackageStore, FULL_NAME, type AgentManifest, type PackageKind, type PackageSnapshot, type TenantPackages, type ToolManifest, type ToolRuntime, type WorkflowManifest } from './packages.ts';
+import { PACKAGE_KINDS, PackageError, PackageStore, FULL_NAME, groupOf, type AgentManifest, type PackageKind, type PackageSnapshot, type TenantPackages, type ToolManifest, type ToolRuntime, type WorkflowManifest } from './packages.ts';
 import { githubIssuesFiles, isGitHubIssues } from './githubIssues.ts';
 import { validate } from './schema.ts';
 import { writeTar } from './tar.ts';
@@ -375,12 +375,12 @@ export class PackageRunner {
      */
     prepare(request: RunRequest, scope: RunScope, runId = `run_${randomBytes(9).toString('base64url')}`): PreparedRun {
         if (request.kind === 'workflow') throw new PackageError('workflow-is-started', 400);
-        const view = this.deps.store.view(request.kind, request.name);
+        const view = this.deps.store.view(request.kind, request.name, scope.tenant);
         if (!view) throw new PackageError('no-package', 404);
         if (view.status === 'broken') throw new PackageError('broken', 409, view.problem ? [view.problem] : undefined);
         // Runner #14: what is built in the runner is switched on for every tenant.
         if (!this.deps.store.isBuiltIn(request.kind, request.name) && !this.deps.tenants.isActive(scope.tenant, request.kind, request.name)) throw new PackageError('not-active', 409);
-        const snapshot = this.deps.store.snapshot(request.kind, request.name);
+        const snapshot = this.deps.store.snapshot(request.kind, request.name, scope.tenant);
         if (!snapshot) throw new PackageError('no-package', 404);
         if (snapshot.manifest.kind === 'workflow') throw new PackageError('workflow-is-started', 400);
         if (snapshot.manifest.kind === 'tool') {
@@ -393,15 +393,15 @@ export class PackageRunner {
             const problems = validate(command.inputSchema, request.input);
             if (problems.length) throw new PackageError('invalid-input', 422, problems);
             if (snapshot.manifest.execution === 'harness') {
-                const owner = snapshot.record.owner;
-                const names = snapshot.manifest.tools.map((tool) => PackageStore.toolName(owner, tool));
+                const group = groupOf(snapshot.record.name);
+                const names = snapshot.manifest.tools.map((tool) => PackageStore.toolName(group, tool));
                 const off = names.filter((tool) => {
-                    const toolView = this.deps.store.view('tool', tool);
+                    const toolView = this.deps.store.view('tool', tool, scope.tenant);
                     return !toolView || toolView.status !== 'ready' || !this.deps.tenants.isActive(scope.tenant, 'tool', tool);
                 });
                 if (off.length) throw new PackageError('tool-not-active', 409, off);
                 const unset = names.filter((tool) => {
-                    const toolSnapshot = this.deps.store.snapshot('tool', tool);
+                    const toolSnapshot = this.deps.store.snapshot('tool', tool, scope.tenant);
                     return toolSnapshot?.manifest.kind === 'tool' && this.missingConfig(scope.tenant, tool, toolSnapshot.manifest).length > 0;
                 });
                 if (unset.length) throw new PackageError('needs-config', 409, unset);
@@ -450,12 +450,12 @@ export class PackageRunner {
      * not offer in their chats, as the kits of the sessions of an app): the app opening an agent chat names it on purpose.
      */
     agentForChat(scope: RunScope, name: string, commandName?: string): AgentForChat {
-        const view = this.deps.store.view('agent', name);
+        const view = this.deps.store.view('agent', name, scope.tenant);
         if (!view) throw new PackageError('no-package', 404);
         if (view.status === 'broken') throw new PackageError('broken', 409, view.problem ? [view.problem] : undefined);
         if (this.deps.store.isBuiltIn('agent', name)) throw new PackageError('built-in', 403);
         if (!this.deps.tenants.isActive(scope.tenant, 'agent', name)) throw new PackageError('not-active', 409);
-        const snapshot = this.deps.store.snapshot('agent', name);
+        const snapshot = this.deps.store.snapshot('agent', name, scope.tenant);
         if (!snapshot || snapshot.manifest.kind !== 'agent') throw new PackageError('no-package', 404);
         const manifest = snapshot.manifest;
         if (manifest.execution !== 'harness') throw new PackageError('not-harness', 409);
@@ -463,9 +463,9 @@ export class PackageRunner {
         const tools = new Map<string, AgentChatTool>();
         const off: string[] = [];
         for (const tool of manifest.tools) {
-            const fullName = PackageStore.toolName(snapshot.record.owner, tool);
-            const toolView = this.deps.store.view('tool', fullName);
-            const toolSnapshot = this.deps.store.snapshot('tool', fullName);
+            const fullName = PackageStore.toolName(groupOf(snapshot.record.name), tool);
+            const toolView = this.deps.store.view('tool', fullName, scope.tenant);
+            const toolSnapshot = this.deps.store.snapshot('tool', fullName, scope.tenant);
             if (!toolView || toolView.status !== 'ready' || !this.deps.tenants.isActive(scope.tenant, 'tool', fullName) || !toolSnapshot || toolSnapshot.manifest.kind !== 'tool') {
                 off.push(fullName);
                 continue;
@@ -620,8 +620,8 @@ export class PackageRunner {
         const model = this.modelOf(manifest, request, scope);
         const tools = new Map<string, { fullName: string; manifest: ToolManifest; snapshot: PackageSnapshot & { manifest: ToolManifest } }>();
         for (const tool of manifest.tools) {
-            const fullName = PackageStore.toolName(snapshot.record.owner, tool);
-            const toolSnapshot = this.deps.store.snapshot('tool', fullName);
+            const fullName = PackageStore.toolName(groupOf(snapshot.record.name), tool);
+            const toolSnapshot = this.deps.store.snapshot('tool', fullName, scope.tenant);
             if (!toolSnapshot || toolSnapshot.manifest.kind !== 'tool') throw new PackageError('tool-not-active', 409, [fullName]);
             tools.set(harnessToolName(fullName), { fullName, manifest: toolSnapshot.manifest, snapshot: toolSnapshot as PackageSnapshot & { manifest: ToolManifest } });
         }
@@ -863,7 +863,7 @@ export class PackageRunner {
                 continue;
             }
             if (decision.input) write.input = decision.input;
-            const toolSnapshot = this.deps.store.snapshot('tool', write.tool);
+            const toolSnapshot = this.deps.store.snapshot('tool', write.tool, scope.tenant);
             if (!toolSnapshot || toolSnapshot.manifest.kind !== 'tool' || !this.deps.tenants.isActive(scope.tenant, 'tool', write.tool)) {
                 Object.assign(write, { status: 'failed', error: 'tool-not-active' });
                 continue;
