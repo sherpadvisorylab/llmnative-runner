@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
-## [Unreleased]
+## [2.24.0] - 2026-12-23
 
 ### Added
 - Agent chats run the tools of their agent that write (runner #36). A tool with `approval: "person"` waits for a
