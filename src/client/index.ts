@@ -114,7 +114,7 @@ export type RunnerToolManifest = {
     /** Runner #36: in an agent chat a person approves each call first (a tool that writes only). */
     approval?: 'person';
     /** Runner #36: the connections of the tenant it gets (RUNNER_TOOL_CONNECTIONS): GitHub as a token of one call. */
-    connections?: Array<'github' | 'memory'>;
+    connections?: Array<'github' | 'memory' | 'google'>;
     /** Runner #36: with `connections: ["github"]`, the permissions of its token, limited to the repository of the project. */
     github?: Record<string, 'read' | 'write'>;
     /** Runner #36: it gets the configuration of the project of its chat or run (RUNNER_PROJECT). */
@@ -183,8 +183,8 @@ export type RunnerWorkflowView = {
 export const GITHUB_ISSUES = 'github-issues';
 /** #14: the versions of the contract with the repositories (`contract` of `.playbook/dispatch.json`; none: 1) the runner knows. */
 export const GITHUB_ISSUES_CONTRACTS: readonly number[] = [1];
-/** #14: the connections of a tenant: its GitHub App, its memory. */
-export type RunnerConnectionName = 'github' | 'memory';
+/** #14: the connections of a tenant: its GitHub App, its memory; #39 a Google service account, read only. */
+export type RunnerConnectionName = 'github' | 'memory' | 'google';
 /** #14: a connection of the tenant: names only, never a value; `github` with its one address and the events no workflow took. */
 export type RunnerConnectionView = {
     name: RunnerConnectionName;
@@ -223,6 +223,26 @@ export type RunnerNotification = {
     type: 'run'; event: 'started' | 'needs-approval' | 'apply-approval' | 'finished'; tenant: string; runId: string;
     status: RunnerRunRecord['status']; origin: RunnerRunOrigin; at: string; result?: RunnerRun;
 };
+/**
+ * Runner #39: a follow-up (seguito) of a tool: the runner calls `tool` again every `everySeconds` until it answers
+ * `settled: true`, its time is over (`until`, one last call with `followExpired`) or it failed 5 times in a row.
+ */
+export type RunnerFollowStatus = 'open' | 'settled' | 'expired' | 'failed' | 'stopped';
+export type RunnerFollow = {
+    id: string; tenant: string; tool: string; everySeconds: number; since: string; until: string; next?: string;
+    calls: number; errors: number; status: RunnerFollowStatus;
+    app?: string; project?: string; user?: string; approvedBy?: string; closedAt?: string;
+    /** What the tool said when it settled it. */
+    outcome?: unknown;
+    /** The code of the last error of a call (`exit`, `timeout`, `invalid-output`, `needs-config`, `no-project`…). */
+    error?: string;
+};
+/** Runner #39: what a tool answers to be followed (`follow` of its output, taken off what the agent sees). */
+export type RunnerFollowRequest = { tool: string; input?: Record<string, unknown>; everySeconds: number; forMinutes: number };
+/** Runner #39: a follow-up closed, to the app it comes from (`x-runner-event: follow`), signed as RunnerNotification. */
+export type RunnerFollowNotification = { type: 'follow'; event: Exclude<RunnerFollowStatus, 'open'>; tenant: string; follow: RunnerFollow; at: string };
+/** What the app hears at its address: a run of a workflow, or (#39) a follow-up closed. */
+export type RunnerAppNotification = RunnerNotification | RunnerFollowNotification;
 export type RunnerToolConfigView = { fields: Array<RunnerPackageConfigField & { given: boolean }>; missing: string[] };
 /** 2.11: a model of a run, on a provider. */
 export type RunnerRunModel = { provider: string; model: string; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' };
@@ -719,6 +739,21 @@ export class RunnerClient {
     /** Runner #36: the configuration of a project taken away. */
     async removeProject(project: string): Promise<boolean> {
         return (await this.request<{ removed: boolean }>('DELETE', `/v1/tenant/projects/${project.split('/').map(encodeURIComponent).join('/')}`)).removed;
+    }
+
+    /** Runner #39: the follow-ups of the tools of the tenant: the open ones and those closed in the last 7 days. */
+    async follows(): Promise<RunnerFollow[]> {
+        return (await this.request<{ follows: RunnerFollow[] }>('GET', '/v1/tenant/follows')).follows;
+    }
+
+    /** Runner #39: a follow-up stopped (`stopped`); false when it is no longer open. */
+    async stopFollow(id: string): Promise<boolean> {
+        try {
+            return (await this.request<{ stopped: boolean }>('DELETE', `/v1/tenant/follows/${encodeURIComponent(id)}`)).stopped;
+        } catch (error) {
+            if (error instanceof RunnerError && error.status === 404) return false;
+            throw error;
+        }
     }
 
     /** #14: a connection of the tenant (its GitHub App, its memory): which values are given, never the values. */

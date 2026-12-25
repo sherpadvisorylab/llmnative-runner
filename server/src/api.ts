@@ -55,8 +55,9 @@ import type { Runtime } from './runtime.ts';
 //   GET|PUT /v1/tenant/workflows/<owner>/<name>/rules      (tenant, packages:tenant) 2.15: runMinutes, failuresToError, maxPerGroup
 //   POST /v1/tenant/workflows/<o>/<n>/webhooks/<trigger>/rotate  (tenant, packages:tenant) 2.9: a new address
 //   POST /v1/tenant/workflows/<o>/<n>/applies/<run>/approve|reject  (tenant, run) 2.9: an `apply` waiting for a person
-//   GET|PUT /v1/tenant/connections/<github|memory>       (tenant, packages:tenant) #14: a connection of the tenant, names only
+//   GET|PUT /v1/tenant/connections/<github|memory|google>  (tenant, packages:tenant) #14: a connection of the tenant, names only
 //   GET|PUT|DELETE /v1/tenant/projects/<project>         (tenant, packages:tenant) #36: the configuration of a project
+//   GET /v1/tenant/follows, DELETE …/<id>                (tenant, packages:tenant) #39: the follow-ups of its tools, stop one
 //   POST /v1/tenant/connections/github/webhook/rotate    (tenant, packages:tenant) #14: a new address for its GitHub App
 //   GET|PUT /v1/platform/notify                          (platform of an app) 2.9: where it hears of the runs of its workflows
 //   POST /v1/run                                         (tenant, run) runs a package switched on, synchronously; 2.8: with
@@ -753,8 +754,24 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
         }
         if (request.method === 'DELETE') {
             const removed = runtime.projects.remove(scope.tenant, project);
-            if (removed) log('project removed', { tenant: scope.tenant, project, by: keyName(caller) });
-            return send(response, 200, { removed });
+            // Runner #39: its follow-ups stop with it.
+            const stopped = runtime.follows.closeProject(scope.tenant, project);
+            if (removed) log('project removed', { tenant: scope.tenant, project, by: keyName(caller), ...(stopped ? { follows: stopped } : {}) });
+            return send(response, 200, { removed, ...(stopped ? { followsStopped: stopped } : {}) });
+        }
+        throw new HttpError(404, 'not found');
+    }
+
+    // Runner #39: the follow-ups of the tools of a tenant (open, and closed in the last days, never their input); one stopped.
+    async function tenantFollows(request: IncomingMessage, response: ServerResponse, caller: Caller, parts: string[]) {
+        const scope = scopeOf(request, caller);
+        need(caller, 'packages:tenant');
+        if (!parts.length && request.method === 'GET') return send(response, 200, { follows: runtime.follows.list(scope.tenant) });
+        if (parts.length === 1 && request.method === 'DELETE') {
+            const stopped = runtime.follows.end(scope.tenant, parts[0]!);
+            if (!stopped) throw new HttpError(404, 'no-follow');
+            log('follow stopped', { tenant: scope.tenant, follow: parts[0], by: keyName(caller) });
+            return send(response, 200, { stopped });
         }
         throw new HttpError(404, 'not found');
     }
@@ -1011,6 +1028,7 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
             if (area === 'tenant' && rest[0] === 'workflows') return await tenantWorkflows(request, response, caller, rest.slice(1));
             if (area === 'tenant' && rest[0] === 'connections') return await tenantConnections(request, response, caller, rest.slice(1));
             if (area === 'tenant' && rest[0] === 'projects' && rest.length > 1) return await tenantProjects(request, response, caller, rest.slice(1));
+            if (area === 'tenant' && rest[0] === 'follows') return await tenantFollows(request, response, caller, rest.slice(1));
             if (area === 'run' && !rest.length && request.method === 'POST') {
                 const scope = scopeOf(request, caller);
                 need(caller, 'run');

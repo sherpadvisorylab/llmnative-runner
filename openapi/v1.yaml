@@ -391,12 +391,12 @@ paths:
       requestBody: { content: { application/json: { schema: { type: object, properties: { reason: { type: string } } } } } }
       responses: { '200': { description: WorkflowView }, '409': { description: nothing-to-apply } }
   /v1/tenant/connections/{name}:
-    parameters: [{ name: name, in: path, required: true, schema: { enum: [github, memory] } }]
+    parameters: [{ name: name, in: path, required: true, schema: { enum: [github, memory, google] } }]
     get:
       summary: '(tenant, packages:tenant, 2.19) A connection of the tenant: the fields given and missing, never a value; github with its webhook { path, url } | null and events { unrouted, contract, last? }'
       responses: { '200': { description: '{ name, fields: [{ name, label, secret, required, given }], missing, complete, webhook?, events? }' }, '404': { description: not found } }
     put:
-      summary: (tenant, packages:tenant, 2.19) Sets its values (a string), null takes one away, the others stay; github {appId, privateKey, installationId?, webhookSecret}, memory {url, key}
+      summary: (tenant, packages:tenant, 2.19) Sets its values (a string), null takes one away, the others stay; github {appId, privateKey, installationId?, webhookSecret}, memory {url, key}, google {serviceAccount} (runner #39: the JSON key of a service account that reads only)
       requestBody: { content: { application/json: { schema: { type: object, additionalProperties: { type: [string, 'null'] } } } } }
       responses: { '200': { description: the connection }, '400': { description: 'invalid, unknown field: …' } }
   /v1/tenant/projects/{project}:
@@ -409,8 +409,17 @@ paths:
       requestBody: { content: { application/json: { schema: { type: object, properties: { repository: { type: string } } } } } }
       responses: { '200': { description: the configuration }, '400': { description: 'invalid { problems }' } }
     delete:
-      summary: '(tenant, packages:tenant, runner #36) Takes it away'
-      responses: { '200': { description: '{ removed }' } }
+      summary: '(tenant, packages:tenant, runner #36) Takes it away; runner #39: its follow-ups stop (followsStopped)'
+      responses: { '200': { description: '{ removed, followsStopped? }' } }
+  /v1/tenant/follows:
+    get:
+      summary: "(tenant, packages:tenant, runner #39) The follow-ups of the tools of the tenant: those open and those closed in the last 7 days, oldest first, never their input. A tool answers follow { tool (of its group), input?, everySeconds 30-86400, forMinutes 1-1440 } and the runner calls that tool again, with the context of the call it comes from, until it answers settled: true, its time is over or it fails 5 times in a row"
+      responses: { '200': { description: '{ follows: [{ id, tenant, tool, everySeconds, since, until, next?, calls, errors, status open|settled|expired|failed|stopped, app?, project?, user?, approvedBy?, closedAt?, outcome?, error? }] }' } }
+  /v1/tenant/follows/{id}:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string, pattern: '^fl_[A-Za-z0-9_-]{12}$' } }]
+    delete:
+      summary: '(tenant, packages:tenant, runner #39) Stops one; the apps of its tool hear it'
+      responses: { '200': { description: '{ stopped: true }' }, '404': { description: no-follow (unknown, or no longer open) } }
   /v1/tenant/connections/github/webhook/rotate:
     post:
       summary: (tenant, packages:tenant, 2.19) A new address for the webhook of the GitHub App of the tenant; the old one answers 404 from now

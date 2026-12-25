@@ -1,5 +1,5 @@
 // Runner #14: the connections of a tenant, what every workflow of a type of the runner uses: its GitHub App (and the
-// secret of its webhook) and its memory. One for the tenant, not one for each package: the workflows `github-issues` of
+// secret of its webhook) and its memory; #39: a service account of Google, read only, for the tools that declare it. One for the tenant, not one for each package: the workflows `github-issues` of
 // a tenant share the App and its one address of webhook (workflows.ts).
 //
 //   DATA_DIR/tenants/<t>/connections/<name>.json   its values (0600): for the hooks only, never in an answer or a log
@@ -21,6 +21,11 @@ export const CONNECTIONS = {
     memory: [
         { name: 'url', label: 'Address', secret: false, required: true },
         { name: 'key', label: 'API key', secret: true, required: true },
+    ],
+    // Runner #39: a service account of Google the app gives read only (the rollout of a release): for the tools that
+    // declare it, never in an answer or a log. The runner neither uses it nor checks what it may do.
+    google: [
+        { name: 'serviceAccount', label: 'Service account (JSON key, read only)', secret: true, required: true },
     ],
 } as const satisfies Record<string, readonly ConfigField[]>;
 

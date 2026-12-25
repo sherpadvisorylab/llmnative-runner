@@ -140,7 +140,16 @@ A tool may ask for what the organization has on the runner: `connections: ["gith
 repository of the project and to the permissions in `github` (`{ "issues": "write" }`), never the private key;
 `"memory"` the address and key of its memory. `project: true` gets the configuration of the project of its chat or
 run in `RUNNER_PROJECT`, which the app pushes with `client.setProject(project, { repository, … })` (no secrets: it
-names them, never their values). Without them the tool answers `needs-config`.
+names them, never their values). Without them the tool answers `needs-config`. `"google"` gets the JSON key of a
+service account of the organization (`setConnection('google', { serviceAccount })`), meant to read only.
+
+**Follow-ups (runner #39).** A tool whose work goes on after its call (a release it started, a rollout after a merge)
+answers `follow: { tool, input, everySeconds, forMinutes }`. The runner takes `follow` off what the agent sees and
+calls that tool of the same group again, every `everySeconds`, with the app, project and person of the call it comes
+from (`RUNNER_CONTEXT` also gets `follow`, `followSince`, `followCalls`), until it answers `settled: true`, its time is
+over (one last call with `followExpired`) or it fails 5 times in a row; a restart goes on with them. The app lists
+them (`client.follows()`), stops one (`client.stopFollow(id)`) and hears when one closes at its notify address
+(`type: "follow"`). Taking a project away stops its follow-ups.
 
 ### Workflows (2.9)
 

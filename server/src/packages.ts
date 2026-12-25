@@ -63,7 +63,7 @@ export type ToolManifest = {
 };
 
 /** Runner #36: the connections of a tenant a tool may work with. */
-export const TOOL_CONNECTIONS = ['github', 'memory'] as const;
+export const TOOL_CONNECTIONS = ['github', 'memory', 'google'] as const;
 export type ToolConnection = (typeof TOOL_CONNECTIONS)[number];
 const GITHUB_PERMISSION = /^[a-z][a-z_]{0,49}$/;
 
