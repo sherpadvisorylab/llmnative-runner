@@ -38,7 +38,7 @@ export type TurnInput = { repository: string; issue: number; agent: string; agen
 type Issue = { number: number; state: string; pull_request?: unknown; comments?: number; labels: Array<string | { name?: string }> };
 
 /** The events of GitHub the workflow listens to. */
-const EVENTS = ['issues', 'issue_comment', 'workflow_run', 'push'];
+const EVENTS = ['issues', 'issue_comment', 'workflow_run', 'push', 'check_run'];
 /** The built-in agent that works every issue. */
 export const AGENT = 'runner/github-issues-agent';
 /** How long a run may last, minutes (the TURN_TIMEOUT of the dispatcher); a claim lasts longer. */
@@ -123,6 +123,16 @@ export async function verify(input: { request?: { headers?: Record<string, strin
             ...(payload.repository ? { repository: { full_name: payload.repository.full_name, default_branch: payload.repository.default_branch } } : {}),
             ...(payload.ref ? { ref: payload.ref } : {}),
             ...(Array.isArray(payload.commits) ? { commits: payload.commits.map((commit: { added?: string[] }) => ({ added: commit.added ?? [] })) } : {}),
+            // Runner #42: a check run, enough to find the rollout of its commit.
+            ...(payload.check_run ? {
+                check_run: {
+                    name: payload.check_run.name,
+                    status: payload.check_run.status,
+                    conclusion: payload.check_run.conclusion ?? null,
+                    head_sha: payload.check_run.head_sha,
+                    check_suite: { head_branch: payload.check_run.check_suite?.head_branch ?? null },
+                },
+            } : {}),
         },
     };
     const repository = typeof payload.repository?.full_name === 'string' ? payload.repository.full_name : undefined;
@@ -197,6 +207,7 @@ export async function select(input: { event?: any; claimed?: string[] }, github:
         if (sources.length) await rules.openSources(name, sources);
         await rules.conflicts(name, workflow);
         await rules.ciGates(name, workflow);
+        await rules.rollouts(name, workflow);
         const open: Issue[] = [];
         for (let page = 1; ; page += 1) {
             const batch = await github.request<Issue[]>('GET', `/repos/${name}/issues?state=open&per_page=100&page=${page}`);
@@ -224,6 +235,12 @@ export async function select(input: { event?: any; claimed?: string[] }, github:
             await rules.handBack(action.repository, action.number, action.comment).catch(() => false);
             await issues(action.repository, [action.number]);
         } else if (action.kind === 'repository') await repository(action.repository, action.sources);
+        else if (action.kind === 'rollout') {
+            // Runner #42: only the rollout of that commit; a failed one goes to its agent, whose turn starts now.
+            const workflow = await ours(action.repository);
+            const moved = workflow ? await rules.rollouts(action.repository, workflow, { sha: action.sha, branch: action.branch }) : [];
+            if (moved.length) await issues(action.repository, moved);
+        }
     } else if ((event.type === 'chain' || event.type === 'credit') && typeof event.object === 'string') {
         // The agent left the issue to another: its next turn now, not at the next event. Or its run was out of credit
         // and another of its models has some (runner 2.11): again at once.

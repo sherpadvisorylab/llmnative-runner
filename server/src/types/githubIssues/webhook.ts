@@ -31,6 +31,8 @@ export type WebhookAction =
     | { kind: 'repository'; repository: string; sources?: string[] }
     /** A new comment on an issue: maybe a person's answer. */
     | { kind: 'comment'; repository: string; number: number; comment: { body: string; user: { login: string; type: string } } }
+    /** Runner #42: a check run that ended on a commit of a branch: maybe the rollout of a release. */
+    | { kind: 'rollout'; repository: string; sha: string; branch?: string }
     | { kind: 'none' };
 
 /**
@@ -49,7 +51,7 @@ export function sourcesOf(payload: { ref?: string; repository?: { default_branch
 }
 
 /** What an event asks of the dispatcher. */
-export function actionOf(event: string | undefined, payload: { action?: string; issue?: { number: number; pull_request?: unknown }; comment?: { body?: string; user?: { login?: string; type?: string } }; repository?: { full_name: string; default_branch?: string }; ref?: string; commits?: Array<{ added?: string[] }> }): WebhookAction {
+export function actionOf(event: string | undefined, payload: { action?: string; issue?: { number: number; pull_request?: unknown }; comment?: { body?: string; user?: { login?: string; type?: string } }; repository?: { full_name: string; default_branch?: string }; ref?: string; commits?: Array<{ added?: string[] }>; check_run?: { head_sha?: string; check_suite?: { head_branch?: string | null } } }): WebhookAction {
     const repository = payload.repository?.full_name;
     if (!repository) return { kind: 'none' };
     if (event === 'issues' && payload.issue && !payload.issue.pull_request) {
@@ -63,6 +65,11 @@ export function actionOf(event: string | undefined, payload: { action?: string; 
     }
     // A run of Actions that ended: an item waiting at the CI gate may go on (or back).
     if (event === 'workflow_run' && payload.action === 'completed') return { kind: 'repository', repository };
+    // Runner #42: a check run that ended (the hosting's among them) may settle the rollout of a release.
+    if (event === 'check_run' && payload.action === 'completed' && payload.check_run?.head_sha) {
+        const branch = payload.check_run.check_suite?.head_branch;
+        return { kind: 'rollout', repository, sha: payload.check_run.head_sha, ...(branch ? { branch } : {}) };
+    }
     // A new version of the workflow, or a pause, comes with a push; a source merged too.
     if (event === 'push') {
         const sources = sourcesOf(payload);

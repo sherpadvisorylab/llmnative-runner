@@ -54,6 +54,13 @@ export interface Workflow {
     knowledgeTag?: string;
     /** The CI gate: the routes through it, the status of a failed CI, the minutes it may take. */
     ci?: { needs: string; failed: string; timeoutMinutes: number; routes: Record<string, { from: string; to: string; status: string }> };
+    /**
+     * Runner #42: the rollout of a release. Its pushes to `branch` are rolled out by the hosting, whose check runs named
+     * in `checks` (a name, or a name followed by ` (…)`) say on the commit of the merge whether it went well. The release
+     * issue waits open with `label` in the status `status`; passed, it closes; failed or past `timeoutMinutes`, it goes to
+     * `failed.to` with `failed.status`. None: no rollout to listen to.
+     */
+    rollout?: { branch: string; checks: string[]; label?: string; status: string; failed: { to: string; status: string }; timeoutMinutes?: number };
     paused: boolean;
     /** The rank of the repository among the others of the company (`.playbook/state.yaml`): `normal` when not set. */
     priority: 'high' | 'normal' | 'low';
