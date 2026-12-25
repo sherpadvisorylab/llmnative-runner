@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
-## [Unreleased]
+## [2.26.0] - 2026-12-25
 
 ### Added
 - The rollout of a release (runner #42): the type `github-issues` listens to `check_run`. With `rollout` in
