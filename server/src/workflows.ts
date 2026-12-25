@@ -1215,13 +1215,21 @@ export class Workflows {
     private notify(record: RunRecord, event: 'started' | 'needs-approval' | 'apply-approval' | 'finished') {
         const workflow = record.origin?.workflow;
         if (!workflow) return;
-        const app = workflow.split('/')[0]!;
-        const target = readJson<{ url?: string; secret?: string } | null>(this.notifyFile(app), null);
-        if (!target?.url || !target.secret) return;
-        const body = JSON.stringify({
-            type: 'run', event, tenant: record.tenant, runId: record.runId, status: record.status, origin: record.origin, at: new Date(this.now()).toISOString(),
+        this.tell(workflow.split('/')[0]!, 'run', {
+            event, tenant: record.tenant, runId: record.runId, status: record.status, origin: record.origin, at: new Date(this.now()).toISOString(),
             ...(event === 'finished' || event === 'needs-approval' || event === 'apply-approval' ? { result: record.result } : {}),
         });
+    }
+
+    /**
+     * Something for an app at the address where it hears of the runner (`/v1/platform/notify`): signed (HMAC), tried
+     * again when it fails, in order. `type` is the kind (`run` of a workflow, #39 `follow` of a follow-up closed).
+     */
+    tell(app: string, type: string, payload: Record<string, unknown>) {
+        const target = readJson<{ url?: string; secret?: string } | null>(this.notifyFile(app), null);
+        if (!target?.url || !target.secret) return;
+        const event = typeof payload.event === 'string' ? payload.event : type;
+        const body = JSON.stringify({ type, ...payload, ...(payload.at ? {} : { at: new Date(this.now()).toISOString() }) });
         const backoff = this.deps.notifyBackoffMs ?? NOTIFY_BACKOFF_MS;
         const send = async (attempt: number): Promise<void> => {
             const timestamp = String(Math.floor(this.now() / 1000));
@@ -1230,7 +1238,7 @@ export class Workflows {
             try {
                 const response = await (this.deps.fetch ?? fetch)(target.url!, {
                     method: 'POST', body,
-                    headers: { 'content-type': 'application/json', 'x-runner-event': 'run', 'x-runner-timestamp': timestamp, 'x-runner-signature': `sha256=${signature}` },
+                    headers: { 'content-type': 'application/json', 'x-runner-event': type, 'x-runner-timestamp': timestamp, 'x-runner-signature': `sha256=${signature}` },
                     signal: AbortSignal.timeout(10_000),
                 });
                 ok = response.ok;
@@ -1239,7 +1247,7 @@ export class Workflows {
             }
             if (ok) return;
             if (attempt >= backoff.length) {
-                this.deps.log('notify given up', { app, tenant: record.tenant, run: record.runId, event });
+                this.deps.log('notify given up', { app, type, event, ...(typeof payload.tenant === 'string' ? { tenant: payload.tenant } : {}), ...(typeof payload.runId === 'string' ? { run: payload.runId } : {}) });
                 return;
             }
             await new Promise((resolve) => setTimeout(resolve, backoff[attempt]).unref?.());

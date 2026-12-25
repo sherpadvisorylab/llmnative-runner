@@ -69,8 +69,8 @@ describe('manifests', () => {
         expect(problems({ effect: 'write', approval: 'always' })).toEqual(['approval must be "person"']);
         expect(problems({ connections: ['github'], github: { issues: 'write' } })).toEqual(['a tool with connections needs network (the hosts it reaches)']);
         expect(problems({ connections: ['github'], network: ['api.github.com'] })).toEqual(['a tool with the connection github needs github (the permissions of its token)']);
-        expect(problems({ connections: ['slack'], network: ['x'] })).toEqual(['connections must be a list of github, memory']);
-        expect(problems({ connections: ['memory', 'memory'], network: ['x'] })).toEqual(['connections must be a list of github, memory']);
+        expect(problems({ connections: ['slack'], network: ['x'] })).toEqual(['connections must be a list of github, memory, google']);
+        expect(problems({ connections: ['memory', 'memory'], network: ['x'] })).toEqual(['connections must be a list of github, memory, google']);
         expect(problems({ github: { issues: 'write' } })).toEqual(['github is for a tool with the connection github']);
         expect(problems({ connections: ['github'], network: ['x'], github: { issues: 'admin' } })).toEqual(['github must name its permissions, each "read" or "write"']);
         expect(problems({ project: 'yes', display: 'page' })).toEqual(['project must be true', 'display must be "card"']);

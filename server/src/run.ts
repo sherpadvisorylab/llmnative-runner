@@ -228,6 +228,11 @@ export type RunnerDeps = {
      * (RUNNER_TOOL_CONNECTIONS) and the configuration of its project (RUNNER_PROJECT); none: nothing.
      */
     toolEnv?: ToolEnv;
+    /**
+     * Runner #39: a tool that asks to be followed (`follow` of its output): registered, or the reason it is not. Not for
+     * the calls of a follow-up itself (`follow` in their context), whose output the follow-ups read whole.
+     */
+    follow?: (tenant: string, tool: string, context: LaunchContext | undefined, given: unknown) => string | undefined;
 };
 
 export type RunScope = {
@@ -535,12 +540,24 @@ export class PackageRunner {
             const output = jsonOf(ran.stdout);
             const wrong = output === undefined ? ['/: not JSON'] : validate(manifest.outputSchema, output);
             if (wrong.length) return { runId, status: 'error', error: 'invalid-output', problems: wrong };
-            return { runId, status: 'ok', output };
+            return { runId, status: 'ok', output: this.followed(scope.tenant, request, output) };
         } finally {
             const left = (this.running.get(scope.tenant) ?? 1) - 1;
             if (left > 0) this.running.set(scope.tenant, left);
             else this.running.delete(scope.tenant);
         }
+    }
+
+    /**
+     * Runner #39: the output of a tool that asks to be followed, without `follow`: the follow-up registered, or
+     * `followRefused` with why. The output of a call of a follow-up stays whole.
+     */
+    private followed(tenant: string, request: RunRequest, output: unknown): unknown {
+        if (!output || typeof output !== 'object' || Array.isArray(output) || !('follow' in output)) return output;
+        if (request.context?.follow !== undefined || !this.deps.follow) return output;
+        const { follow, ...rest } = output as Record<string, unknown>;
+        const refused = this.deps.follow(tenant, request.name, request.context, follow);
+        return refused ? { ...rest, followRefused: refused } : rest;
     }
 
     /** The provider, model and effort of an agent: those asked, then the manifest's, then the tenant's, then what has credit. */

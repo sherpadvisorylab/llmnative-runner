@@ -19,10 +19,11 @@ import { Credit } from './credit.ts';
 import type { RunnerModule } from './modules.ts';
 import { PlatformLimits } from './limits.ts';
 import { Registry } from './registry.ts';
-import { PackageStore, TenantPackages } from './packages.ts';
+import { PackageError, PackageStore, TenantPackages, groupOf } from './packages.ts';
 import { PackageRunner, type RunScope, type ToolHost } from './run.ts';
 import { RunService } from './runs.ts';
 import { Workflows } from './workflows.ts';
+import { Follows } from './follows.ts';
 
 // Everything the runner holds while it runs: its tenants and keys (registry), the accounts of every scope, and for
 // each tenant its chats, answers and credit. One object, created by main.ts (or by a test with fakes).
@@ -58,6 +59,9 @@ export type RuntimeDeps = {
     gateAgainMs?: number;
     /** Runner #36: how long the approval of a call of a tool in an agent chat waits (tests); by default approvalWaitMs. */
     approvalWaitMs?: number;
+    /** Runner #39: the clock of the follow-ups (off in the tests, which call `follows.tick`), and how often it looks. */
+    followClock?: boolean;
+    followTickMs?: number;
     now?: () => number;
 };
 
@@ -94,6 +98,8 @@ export class Runtime {
     readonly workflows: Workflows;
     /** Runner #22: the chats of the agents of the tenants, and what is kept of them. */
     readonly agentChats: AgentChats;
+    /** Runner #39: the follow-ups (seguiti) of the tools. */
+    readonly follows: Follows;
     /** Runner #25: the services of the machine (a memory next to the runner); none without Docker. */
     readonly services?: MachineServices;
     readonly deps: RuntimeDeps;
@@ -129,6 +135,8 @@ export class Runtime {
             typeConfig: (tenant, manifest) => githubIssuesConfig(manifest, this.connections.values(tenant, 'github'), this.connections.values(tenant, 'memory'), this.packageOfBefore(tenant)),
             // Runner #36: the tools get the connections and the project they ask for.
             toolEnv: toolConnections({ connections: this.connections, projects: this.projects, ...(deps.fetch ? { fetch: deps.fetch } : {}), ...(deps.now ? { now: deps.now } : {}) }),
+            // Runner #39: a tool that asks to be followed.
+            follow: (tenant, tool, context, given) => this.follows.request(tenant, tool, context, given),
             log: deps.log,
             ...(deps.now ? { now: deps.now } : {}),
         });
@@ -177,7 +185,37 @@ export class Runtime {
         for (const done of this.connections.fromPackageOfBefore(this.registry.tenants().map((tenant) => tenant.id), (tenant) => this.packageOfBefore(tenant))) {
             deps.log('connections from the package playbook', done);
         }
+        this.follows = new Follows({
+            dataDir: dir,
+            call: async (record, context) => {
+                const scope = this.runScope(record.tenant, { key: `follow:${record.id}`, label: { ...(record.app ? { app: record.app } : {}), ...(record.project ? { project: record.project } : {}) } });
+                if (!scope) return { status: 'error', error: 'no-tenant' };
+                try {
+                    const ran = await this.runs.run({ kind: 'tool', name: record.tool, input: record.input, context }, scope);
+                    return { status: ran.status, ...(ran.output !== undefined ? { output: ran.output } : {}), ...(ran.error ? { error: ran.error } : {}) };
+                } catch (error) {
+                    return { status: 'error', error: error instanceof PackageError ? error.message : 'failed' };
+                }
+            },
+            check: (tenant, tool) => {
+                const view = this.packages.view('tool', tool, tenant);
+                if (!view) return 'no-package';
+                if (view.status !== 'ready') return view.status;
+                return this.packages.isBuiltIn('tool', tool) || this.tenantPackages.isActive(tenant, 'tool', tool) ? undefined : 'not-active';
+            },
+            // The apps of its tool (those that installed its package) hear when it closes, at their notify address.
+            closed: (record) => {
+                const stored = this.packages.record('tool', record.tool, record.tenant);
+                const apps = new Set(stored?.installedBy.map((item) => item.app) ?? []);
+                if (!apps.size) apps.add(groupOf(record.tool));
+                for (const app of apps) this.workflows.tell(app, 'follow', { event: record.status, tenant: record.tenant, follow: this.follows.view(record) });
+            },
+            log: deps.log,
+            ...(deps.now ? { now: deps.now } : {}),
+            ...(deps.followTickMs ? { tickMs: deps.followTickMs } : {}),
+        });
         this.workflows.start({ clock: deps.workflowClock !== false });
+        if (deps.followClock !== false) this.follows.start();
     }
 
     /** Runner #14: what a tenant gave the package `playbook` of before (its GitHub App, its memory, its rules); none: nothing. */
@@ -248,6 +286,7 @@ export class Runtime {
         this.tenants.delete(id);
         this.accounts.forget(id);
         this.workflows.forgetTenant(id);
+        this.follows.forgetTenant(id);
         return this.registry.removeTenant(id);
     }
 
@@ -298,6 +337,7 @@ export class Runtime {
 
     async stop() {
         this.workflows.stop();
+        this.follows.stop();
         for (const tenant of this.tenants.values()) await tenant.chats.closeAll();
     }
 }

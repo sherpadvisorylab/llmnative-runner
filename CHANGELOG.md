@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [Unreleased]
+
+### Added
+- Follow-ups (seguiti, runner #39): a tool whose work does not end with its call answers `follow: { tool, input,
+  everySeconds, forMinutes }`. The runner takes `follow` off what the agent or the app sees and calls that tool (of the
+  same group) again every `everySeconds` (30 s to 1 day), with the app, project and person of the call it comes from,
+  until it answers `settled: true` (with `outcome`), its time is over (at most 24 hours; one last call with
+  `followExpired`) or it fails 5 times in a row. A call may move it (`follow: { input?, everySeconds? }`). Its calls get
+  `follow`, `followSince`, `followCalls` and `followExpired` in `RUNNER_CONTEXT`. What cannot be followed is said as
+  `followRefused`. At most 20 open per tenant; a restart goes on with them.
+- `GET /v1/tenant/follows` and `DELETE /v1/tenant/follows/<id>` (client `follows`, `stopFollow`): the follow-ups of the
+  tenant, open and closed in the last 7 days, never their input. Taking a project away stops its follow-ups. The apps
+  that installed the tool hear when one closes at their notify address (`type: "follow"`, `x-runner-event: follow`,
+  signed as the runs of the workflows).
+- The `google` connection of a tenant (`PUT /v1/tenant/connections/google { serviceAccount }`, a JSON key of a service
+  account meant to read only), given to the tools that declare `connections: ["google"]` in `RUNNER_TOOL_CONNECTIONS`.
+
 ## [2.24.0] - 2026-12-23
 
 ### Added

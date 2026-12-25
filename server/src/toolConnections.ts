@@ -1,7 +1,8 @@
 // Runner #36: what a tool gets of its tenant besides its configuration, when its manifest asks for it:
 //   - RUNNER_TOOL_CONNECTIONS: `github` a token of the installation of the GitHub App of the tenant, asked of GitHub for
 //     this call, limited to the repository of the project and the permissions of the tool (never the private key of
-//     the App); `memory` the address and key of the memory of the tenant, as the hooks get them;
+//     the App); `memory` the address and key of the memory of the tenant, as the hooks get them; #39: `google` the JSON
+//     key of the service account the tenant gave (read only, as its app says);
 //   - RUNNER_PROJECT: the configuration of the project of its chat or run, as its app pushed it (projects.ts).
 // A tool without the project or the connection it needs is refused (`needs-config`). Nothing of it goes in a log.
 import type { TenantConnections } from './connections.ts';
@@ -56,7 +57,7 @@ export function toolConnections(deps: ToolConnectionsDeps): ToolEnv {
 
     return async (tenant, manifest, context) => {
         const wantsGitHub = !!manifest.connections?.includes('github');
-        if (!wantsGitHub && !manifest.connections?.includes('memory') && !manifest.project) return {};
+        if (!manifest.connections?.length && !manifest.project) return {};
         const project = typeof context?.project === 'string' ? context.project : undefined;
         const config = project ? deps.projects.get(tenant, project) : undefined;
         if ((wantsGitHub || manifest.project) && !config) throw new PackageError('needs-config', 409, [project ? `the configuration of the project ${project}` : 'a project']);
@@ -70,6 +71,11 @@ export function toolConnections(deps: ToolConnectionsDeps): ToolEnv {
             const memory = deps.connections.values(tenant, 'memory');
             if (!memory.url || !memory.key) throw new PackageError('needs-config', 409, ['the connection memory of the tenant']);
             connections.memory = { url: memory.url, key: memory.key };
+        }
+        if (manifest.connections?.includes('google')) {
+            const google = deps.connections.values(tenant, 'google');
+            if (!google.serviceAccount) throw new PackageError('needs-config', 409, ['the connection google of the tenant']);
+            connections.google = { serviceAccount: google.serviceAccount };
         }
         if (Object.keys(connections).length) env.RUNNER_TOOL_CONNECTIONS = JSON.stringify(connections);
         if (manifest.project && config) env.RUNNER_PROJECT = JSON.stringify({ name: project, ...config });
