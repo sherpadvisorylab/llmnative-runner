@@ -59,7 +59,8 @@ complete. **The first time** a runner of this version starts, the values a tenan
 
 `github` has one address, `/hooks/wh_…` (`webhook` in `GET /v1/tenant/connections/github`, and the trigger `github` of
 each workflow of the type); `POST /v1/tenant/connections/github/webhook/rotate` gives a new one (the old answers 404).
-The GitHub App sends there the events `issues`, `issue_comment`, `workflow_run`, `push`.
+The GitHub App sends there the events `issues`, `issue_comment`, `workflow_run`, `push` and, with `checks: read`,
+`check_run` (the rollout of a release, runner #42).
 
 `verify` checks the signature with `webhookSecret` and reads `.playbook/dispatch.json` of the repository of the event:
 
@@ -104,6 +105,21 @@ On the default branch (else `develop`):
 | `project` | the project whose choices of models its runs take |
 | `sources`, `answered`, `conflicts`, `ci` | where a source merged in `sources/` goes; the answer of a person; a pull request that no longer merges; the CI gate |
 | `knowledgeTag` | the tag of the memory with its knowledge |
+| `rollout` | runner #42, optional: the rollout of a release (below) |
+
+`rollout` is `{ branch, checks, label?, status, failed: { to, status }, timeoutMinutes? }`. The hosting rolls out the
+pushes to `branch` and writes on the commit check runs; those named in `checks` count, by their name or by their name
+followed by ` (…)` (`App Hosting - Rollout (<project>/<region>/<backend>)`). A release issue waits for its rollout open,
+with `label` and the status `status`, and a comment whose marker is `{ "event": "rollout", "sha": "<merge commit>",
+"at"?: "<ISO time>" }`. At a `check_run` that ended on `branch`, and at each reconciliation, the engine reads the check
+runs of that commit:
+
+- one that counts ended other than `success`, `neutral` or `skipped`: the issue goes to `failed.to` (an agent, else the
+  person) with `failed.status`, a comment with the checks that failed and what they say, and its turn;
+- every name of `checks` has its check, and all ended well: the issue closes (`needs:none`), no turn;
+- else it waits; past `timeoutMinutes` (none: 60) from the marker it goes to `failed.to`, saying which checks never came.
+
+Each outcome is written once (`rollout-result`). Without `rollout`, a `check_run` does nothing.
 
 `.playbook/state.yaml` on the working branch: `paused: true` stops the workflow in the repository, `priority:
 high|normal|low` ranks it.
@@ -119,7 +135,8 @@ workflow, not blocked by another issue, within `maxChanges` when its agent opens
 
 The engine reads and writes comments with a marker `<!-- playbook {json} -->`: `claim` (an agent took it, `from` its
 status before), `leave` (it handed it over), `turn-failed` (the count of `failuresToBlock`), `interrupted` (a turn
-stopped without ending, or out of credit: `reason: credit`), `conflict`. A comment of a person on an issue waiting for
+stopped without ending, or out of credit: `reason: credit`), `conflict`, `rollout` (the release waits for its rollout,
+written by the package) and `rollout-result` (its outcome). A comment of a person on an issue waiting for
 one (`answered`) hands it back to the agent that asked.
 
 ### The turn

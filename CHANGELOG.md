@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [Unreleased]
+
+### Added
+- The rollout of a release (runner #42): the type `github-issues` listens to `check_run`. With `rollout` in
+  `.playbook/dispatch.json` (`branch`, `checks`, `label`, `status`, `failed`, `timeoutMinutes`), the check runs on the
+  commit of the merge decide on the release issue that waits with its `rollout` marker: all those that count passed, it
+  closes with no turn; one failed, or none in time (60 minutes by default), it goes to the agent of `failed` with what
+  they say, and its turn starts. Each outcome once (`rollout-result`); without `rollout`, nothing changes.
+
 ## [2.25.0] - 2026-12-25
 
 ### Added

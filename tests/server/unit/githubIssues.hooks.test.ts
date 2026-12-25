@@ -46,12 +46,19 @@ const GATED = {
     ci: { needs: 'ci', failed: 'ci-failed', timeoutMinutes: 30, routes: { 'developer-developed-reviewer': { from: 'developer', to: 'reviewer', status: 'developed' } } },
 };
 
-function fakeGitHub(options: { paused?: boolean; priority?: string; openPulls?: number[]; ci?: boolean; dirty?: boolean; workflow?: object | null; settling?: number; ciPending?: boolean } = {}) {
+/** Runner #42: the workflow with the rollout of its releases, failed ones to the architect (the tester of the release here). */
+const ROLLOUT = {
+    ...WORKFLOW,
+    rollout: { branch: 'main', checks: ['App Hosting - Rollout', 'Deploy'], label: 'release', status: 'in-rollout', failed: { to: 'architect', status: 'rollout-failed' }, timeoutMinutes: 60 },
+};
+
+function fakeGitHub(options: { paused?: boolean; priority?: string; openPulls?: number[]; ci?: boolean; dirty?: boolean; workflow?: object | null; settling?: number; ciPending?: boolean; checkRuns?: object[] } = {}) {
     /** Runner #18: GitHub still working out whether the pull requests merge, for this many asks. */
     let settling = options.settling ?? 0;
     const asked = { pulls: 0 };
     const issues = new Map<number, FakeIssue>();
     const tokens: Array<{ repository: string; permissions: TokenPermissions }> = [];
+    const checked: string[] = [];
     const file = (text: string) => ({ content: Buffer.from(text).toString('base64') });
     const bot = (body: string, at = '2026-12-12T08:00:00Z') => ({ body, user: { login: 'acme-playbook[bot]', type: 'Bot' }, created_at: at });
     const add = (number: number, labels: string[], comments: FakeIssue['comments'] = []) =>
@@ -78,6 +85,11 @@ function fakeGitHub(options: { paused?: boolean; priority?: string; openPulls?: 
             // Runner #20: a CI still running on the commit of the leave.
             if (path.startsWith('/repos/acme/app/actions/runs?')) return { workflow_runs: options.ciPending ? [{ id: 1, name: 'CI', status: 'in_progress', conclusion: null }] : [] } as T;
             if (path.startsWith('/repos/acme/app/actions/workflows')) return { total_count: options.ciPending ? 1 : 0 } as T;
+            if ((match = /^\/repos\/acme\/app\/commits\/([0-9a-f]+)\/check-runs\?/.exec(path))) return (checked.push(match[1]!), { total_count: (options.checkRuns ?? []).length, check_runs: options.checkRuns ?? [] }) as T;
+            if ((match = /^\/repos\/acme\/app\/issues\/(\d+)$/.exec(path)) && method === 'PATCH') {
+                issues.get(Number(match[1]))!.state = (body as { state: string }).state;
+                return {} as T;
+            }
             if ((match = /^\/repos\/acme\/app\/issues\/(\d+)\/comments\?/.exec(path)) && method === 'GET') return issues.get(Number(match[1]))!.comments as T;
             if ((match = /^\/repos\/acme\/app\/issues\/(\d+)\/comments$/.exec(path)) && method === 'POST') {
                 issues.get(Number(match[1]))!.comments.push(bot((body as { body: string }).body, '2026-12-12T09:00:00Z'));
@@ -107,7 +119,7 @@ function fakeGitHub(options: { paused?: boolean; priority?: string; openPulls?: 
             return 'ghs_turn_token';
         },
     };
-    return { github, issues, tokens, add, bot, asked };
+    return { github, issues, tokens, add, bot, asked, checked };
 }
 
 export const signed = (body: string, event: string, secret = 'hook-secret') => ({
@@ -299,6 +311,79 @@ describe('select', () => {
         const { objects } = await select({ event }, fake.github, config);
         expect(fake.issues.get(7)!.labels).toEqual(['needs:architect', 'status:answered']);
         expect(objects.map((item) => item.key)).toEqual(['acme/app#7']);
+    });
+});
+
+describe('runner #42: the rollout of a release', () => {
+    const SHA = 'abc1234def5678abc1234def5678abc1234def56';
+    const rolloutMarker = (at = new Date().toISOString()) => `<!-- playbook {"event":"rollout","agent":"release","sha":"${SHA}","at":"${at}"} -->\n**Release** · in rollout`;
+    const checkEvent = (conclusion: string, branch = 'main', sha = SHA) => ({ type: 'github', name: 'check_run', payload: { action: 'completed', repository: { full_name: 'acme/app', default_branch: 'develop' }, check_run: { name: 'App Hosting - Rollout (app-prod/europe-west4/app)', status: 'completed', conclusion, head_sha: sha, check_suite: { head_branch: branch } } } });
+    const hosting = (conclusion: string | null, status = 'completed') => ({ name: 'App Hosting - Rollout (app-prod/europe-west4/app)', status, conclusion, html_url: 'https://github.com/acme/app/runs/1', output: { title: conclusion === 'failure' ? 'Build failed' : 'Rolled out', summary: conclusion === 'failure' ? 'npm run build exited with 1' : '' } });
+    const deploy = { name: 'Deploy', status: 'completed', conclusion: 'success', html_url: 'https://github.com/acme/app/runs/2' };
+
+    it('verify keeps of a check run only what finds its rollout', async () => {
+        const body = JSON.stringify({ action: 'completed', check_run: { id: 1, name: 'Deploy', status: 'completed', conclusion: 'failure', head_sha: SHA, output: { text: 'x'.repeat(1000) }, check_suite: { head_branch: 'main', pull_requests: [] }, app: { slug: 'github-actions' } }, repository: { full_name: 'acme/app', default_branch: 'develop' } });
+        const verified = await verify(signed(body, 'check_run'), config) as { accept: boolean; event: { payload: Record<string, unknown> } };
+        expect(verified.accept).toBe(true);
+        expect(verified.event.payload).toEqual({ action: 'completed', repository: { full_name: 'acme/app', default_branch: 'develop' }, check_run: { name: 'Deploy', status: 'completed', conclusion: 'failure', head_sha: SHA, check_suite: { head_branch: 'main' } } });
+    });
+
+    it('a check that counts failed on the commit of the merge: the release goes to the tester, with what it says, and its turn starts', async () => {
+        const fake = fakeGitHub({ workflow: ROLLOUT, checkRuns: [hosting('failure'), deploy] });
+        fake.add(9, ['release', 'needs:none', 'status:in-rollout'], [fake.bot(rolloutMarker())]);
+        const { objects } = await select({ event: checkEvent('failure') }, fake.github, config);
+        const issue = fake.issues.get(9)!;
+        expect(issue.labels).toEqual(['release', 'needs:architect', 'status:rollout-failed']);
+        expect(issue.state).toBe('open');
+        const said = issue.comments.at(-1)!.body;
+        expect(said).toContain('"event":"rollout-result"');
+        expect(said).toContain('**Rollout** → **Architect** · status:rollout-failed · failed on abc1234');
+        expect(said).toContain('npm run build exited with 1');
+        expect(objects).toMatchObject([{ key: 'acme/app#9', state: 'architect' }]);
+        // Once: the same event again finds the outcome written.
+        await select({ event: checkEvent('failure') }, fake.github, config);
+        expect(issue.comments.filter((comment) => comment.body.includes('rollout-result'))).toHaveLength(1);
+    });
+
+    it('every check that counts passed: the release closes, with no turn; one still running: it waits', async () => {
+        const running = fakeGitHub({ workflow: ROLLOUT, checkRuns: [hosting('success'), { ...deploy, status: 'in_progress', conclusion: null }] });
+        running.add(9, ['release', 'needs:none', 'status:in-rollout'], [running.bot(rolloutMarker())]);
+        expect((await select({ event: checkEvent('success') }, running.github, config)).objects).toEqual([]);
+        expect(running.issues.get(9)!.state).toBe('open');
+
+        const fake = fakeGitHub({ workflow: ROLLOUT, checkRuns: [hosting('success'), deploy, { name: 'CI', status: 'completed', conclusion: 'failure' }] });
+        fake.add(9, ['release', 'needs:none', 'status:in-rollout'], [fake.bot(rolloutMarker())]);
+        const { objects } = await select({ event: checkEvent('success') }, fake.github, config);
+        expect(objects).toEqual([]);
+        expect(fake.issues.get(9)!.state).toBe('closed');
+        expect(fake.issues.get(9)!.comments.at(-1)!.body).toContain('**Rollout** → **Closed** · online:');
+    });
+
+    it('nothing for a check of another branch or commit, an issue without its marker, or a repository without rollout', async () => {
+        const fake = fakeGitHub({ workflow: ROLLOUT, checkRuns: [hosting('failure')] });
+        fake.add(9, ['release', 'needs:none', 'status:in-rollout'], [fake.bot(rolloutMarker())]);
+        fake.add(10, ['release', 'needs:none', 'status:in-rollout']);
+        await select({ event: checkEvent('failure', 'playbook/issue-4') }, fake.github, config);
+        await select({ event: checkEvent('failure', 'main', 'ffffffffffffffffffffffffffffffffffffffff') }, fake.github, config);
+        expect(fake.checked).toEqual([]);
+        expect(fake.issues.get(9)!.labels).toContain('status:in-rollout');
+        await select({ event: checkEvent('failure') }, fake.github, config);
+        expect(fake.issues.get(10)!.labels).toContain('status:in-rollout');
+
+        const none = fakeGitHub({ checkRuns: [hosting('failure')] });
+        none.add(9, ['release', 'needs:none', 'status:in-rollout'], [none.bot(rolloutMarker())]);
+        await select({ event: checkEvent('failure') }, none.github, config);
+        expect(none.issues.get(9)!.labels).toContain('status:in-rollout');
+        expect(none.checked).toEqual([]);
+    });
+
+    it('no outcome in time: the reconciliation gives it to the tester, saying which check never came', async () => {
+        const fake = fakeGitHub({ workflow: ROLLOUT, checkRuns: [hosting('success')] });
+        fake.add(9, ['release', 'needs:none', 'status:in-rollout'], [fake.bot(rolloutMarker(new Date(Date.now() - 61 * 60_000).toISOString()))]);
+        const { objects } = await select({}, fake.github, config);
+        expect(fake.issues.get(9)!.labels).toEqual(['release', 'needs:architect', 'status:rollout-failed']);
+        expect(fake.issues.get(9)!.comments.at(-1)!.body).toContain('Never arrived: `Deploy`.');
+        expect(objects).toMatchObject([{ key: 'acme/app#9', state: 'architect' }]);
     });
 });
 

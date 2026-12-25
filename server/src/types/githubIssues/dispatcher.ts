@@ -7,6 +7,7 @@ import { noteUsage, usageOfOutput, type TurnUsage } from './usage.ts';
 import { accountKey, candidateEnv, candidateName, candidates, connectedAccounts, outOfCredit, type Candidate as ModelCandidate } from './providers.ts';
 import { knowledgeKeeper, type IssueState } from './knowledge.ts';
 import { billedMinutes, failingLines, failureReport, gateVerdict, pendingGate, type GateComment, type RunJob, type WorkflowRun } from './ciGate.ts';
+import { isRolloutCheck, pendingRollout, rolloutReport, rolloutVerdict, type CheckRun, type RolloutComment } from './rollout.ts';
 import { BYTES_PER_LINE, VALUATION_MODEL, VALUE_MARKER, agentSecondsOf, eslocOf, valuationComment, valuationOf, type PullFile } from './valuation.ts';
 
 // The dispatcher: an issue whose `needs:` label is an agent of the workflow of its repository gets a
@@ -116,6 +117,8 @@ const CONFLICTS_TRY_MS = 3_000;
 const MAX_CREDIT_TRIES = 6;
 /** While an item waits at the CI gate, its repository is looked at again after this. */
 const GATE_AGAIN_MS = 60_000;
+/** Runner #42: how long a rollout may take when the workflow does not say. */
+const ROLLOUT_TIMEOUT_MINUTES = 60;
 export const issueKey = (repository: string, number: number) => `${repository}#${number}`;
 
 export class Dispatcher {
@@ -880,6 +883,61 @@ ${body}`,
         return moved;
     }
 
+    /**
+     * Runner #42: the release issues waiting for their rollout (`rollout.status`, with its rollout marker). The check runs
+     * on the commit of the merge decide: all those that count passed, the issue closes with no turn; one failed, or none
+     * came in `timeoutMinutes`, it goes to `rollout.failed.to` with what they say. `event`: a check run that ended, only
+     * its branch and its commit are looked at. Each outcome is written once (its marker). Returns the issues moved to an
+     * agent, for their turn.
+     */
+    async rollouts(repository: string, workflow: Workflow, event?: { sha: string; branch?: string }): Promise<number[]> {
+        const moved: number[] = [];
+        const rollout = workflow.rollout;
+        if (!rollout?.status || !Array.isArray(rollout.checks) || !rollout.checks.length || !rollout.failed?.to) return moved;
+        if (event && event.branch !== rollout.branch) return moved;
+        const timeout = Number.isInteger(rollout.timeoutMinutes) && rollout.timeoutMinutes! > 0 ? rollout.timeoutMinutes! : ROLLOUT_TIMEOUT_MINUTES;
+        const statusLabel = workflow.statusPrefix + rollout.status;
+        const waiting = await this.github.request<Issue[]>('GET', `/repos/${repository}/issues?state=open&labels=${encodeURIComponent(statusLabel)}&per_page=100`).catch(() => [] as Issue[]);
+        for (const issue of waiting.filter((candidate) => !candidate.pull_request)) {
+            const key = issueKey(repository, issue.number);
+            try {
+                const names = workOf(workflow, issue.labels).names;
+                if (rollout.label && !names.includes(rollout.label)) continue;
+                const base = `/repos/${repository}/issues/${issue.number}`;
+                const last = Math.max(1, Math.ceil((typeof issue.comments === 'number' ? issue.comments : 0) / 100));
+                const comments: RolloutComment[] = [];
+                for (const page of last > 1 ? [last - 1, last] : [last]) comments.push(...await this.github.request<RolloutComment[]>('GET', `${base}/comments?per_page=100&page=${page}`));
+                const pending = pendingRollout(comments);
+                if (!pending || (event && !pending.sha.startsWith(event.sha) && !event.sha.startsWith(pending.sha))) continue;
+                const { check_runs: runs = [] } = await this.github.request<{ check_runs?: CheckRun[] }>('GET', `/repos/${repository}/commits/${pending.sha}/check-runs?per_page=100`);
+                const verdict = rolloutVerdict(runs, rollout.checks, this.now() - pending.at, timeout);
+                if (verdict === 'wait') continue;
+                const fresh = await this.github.request<Issue>('GET', base);
+                // Moved meanwhile by a person: theirs to decide.
+                if (fresh.state !== 'open' || !workOf(workflow, fresh.labels).names.includes(statusLabel)) continue;
+                const short = pending.sha.slice(0, 7);
+                const to = verdict === 'passed' ? 'none' : workflow.agents[rollout.failed.to] || rollout.failed.to === workflow.human ? rollout.failed.to : workflow.human;
+                const status = verdict === 'passed' ? rollout.status : rollout.failed.status;
+                const toName = to === workflow.human ? 'Human' : workflow.agents[to]?.name ?? to;
+                const body = verdict === 'passed'
+                    ? `**Rollout** → **Closed** · online: ${runs.filter((run) => isRolloutCheck(run.name, rollout.checks)).map((run) => run.html_url ? `[${run.name}](${run.html_url})` : run.name).join(', ')} passed on ${short}.`
+                    : `**Rollout** → **${toName}** · ${workflow.statusPrefix}${status} · ${verdict === 'failed' ? 'failed' : 'no outcome'} on ${short}\n\n${rolloutReport(runs, rollout.checks, verdict, timeout)}`;
+                for (const label of workOf(workflow, fresh.labels).names.filter((name) => name.startsWith(workflow.needsPrefix) || name.startsWith(workflow.statusPrefix))) {
+                    await this.github.request('DELETE', `${base}/labels/${encodeURIComponent(label)}`).catch(() => undefined);
+                }
+                await this.github.request('POST', `${base}/labels`, { labels: [workflow.needsPrefix + to, workflow.statusPrefix + status] });
+                await this.github.request('POST', `${base}/comments`, { body: `${MARKER({ event: 'rollout-result', agent: 'dispatcher', result: verdict, to, status, sha: pending.sha })}\n${body}` });
+                if (verdict === 'passed') await this.github.request('PATCH', base, { state: 'closed', state_reason: 'completed' });
+                else if (workflow.agents[to]) moved.push(issue.number);
+                this.log('rollout settled', { issue: key, verdict, to });
+                this.announce({ type: 'issue', at: this.at(), repository, issue: issue.number, action: `rollout-${verdict}` });
+            } catch (error) {
+                this.log('could not look at the rollout of an item', { issue: key, error: (error as Error).message });
+            }
+        }
+        return moved;
+    }
+
     /** What the container of the running turn of an issue takes now, measured when asked; null when none runs. */
     async statsOf(repository: string, issue: number): Promise<TurnStats | null> {
         const turn = this.running.get(issueKey(repository, issue));
@@ -1044,6 +1102,7 @@ The turn of **${agent.name}** stopped without ending (the dispatcher restarted).
             if (!workflow || workflow.paused) return;
             await this.conflicts(repository, workflow);
             await this.ciGates(repository, workflow);
+            await this.rollouts(repository, workflow);
             await this.valuateClosed(repository);
             await this.settleKnowledge(repository, workflow.knowledgeTag);
             for (let page = 1; ; page += 1) {
