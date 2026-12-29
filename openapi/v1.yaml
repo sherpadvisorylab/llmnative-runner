@@ -262,7 +262,7 @@ paths:
     get:
       summary: What can run now for the person (their accounts, then the tenant's)
       parameters: [{ $ref: '#/components/parameters/tenant' }, { $ref: '#/components/parameters/user' }]
-      responses: { '200': { description: '{ providers: [{ id, models, accounts, available, yours, tenant }] }' } }
+      responses: { '200': { description: '{ providers: [{ id, models, accounts, available, yours, tenant, resolved? }] } — resolved (2.27, claude-code only): the version each alias resolves to on this image, as Claude Code said it running ({ opus: claude-opus-5-5 }); an alias not yet seen running is not in it' } }
   /v1/complete:
     post:
       summary: (complete) One answer, no tools

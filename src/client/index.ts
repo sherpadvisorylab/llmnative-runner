@@ -24,7 +24,9 @@ export type RunnerAccount = {
 
 export type RunnerModels = {
     /** `models`: the list a subscription serves; empty for a provider by use, which runs any model the client names. */
-    providers: Array<{ id: RunnerProvider; kind: 'subscription' | 'usage'; models: string[]; accounts: number; available: number; yours: number; tenant: number }>;
+    providers: Array<{ id: RunnerProvider; kind: 'subscription' | 'usage'; models: string[]; accounts: number; available: number; yours: number; tenant: number;
+        /** 2.27 (#45), `claude-code` only: the version each alias resolves to on this runner (`{ opus: 'claude-opus-5-5' }`), as Claude Code said it running; an alias not yet seen running is not in it. */
+        resolved?: Record<string, string> }>;
 };
 
 /** A tenant: an organization (2.0), shared by the apps that work for it. `platforms`: the platform keys that see it. */
