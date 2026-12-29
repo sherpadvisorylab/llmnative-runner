@@ -48,6 +48,10 @@ export type HarnessSignals = {
      * a harness silent too long is stopped: what it was doing.
      */
     last?: { what: 'model' | 'running' | 'ran' | 'step-end'; label?: string };
+    /** 2.27 (#45), Claude Code: the model it runs (its `init` event), the version of Claude Code, the models of its result. */
+    model?: string;
+    claudeCode?: string;
+    modelsUsed?: string[];
 };
 
 const finite = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
@@ -58,12 +62,18 @@ const seconds = (value: unknown) => {
 
 /** One line of the stream-json of Claude Code into the signals of its run. */
 export function readClaudeEvent(event: Record<string, any>, signals: HarnessSignals): void {
+    if (event.type === 'system' && event.subtype === 'init') {
+        if (typeof event.model === 'string') signals.model = event.model;
+        if (typeof event.claude_code_version === 'string') signals.claudeCode = event.claude_code_version;
+        return;
+    }
     if (event.type === 'rate_limit_event') {
         const info = event.rate_limit_info as Record<string, unknown> | undefined;
         if (info?.status === 'rejected') signals.rejectedUntil = seconds(info.resetsAt) ?? signals.rejectedUntil ?? 0;
         return;
     }
     if (event.type !== 'result') return;
+    if (event.modelUsage && typeof event.modelUsage === 'object') signals.modelsUsed = Object.keys(event.modelUsage);
     const usage = event.usage as Record<string, unknown> | undefined;
     if (usage) {
         const read = finite(usage.cache_read_input_tokens);

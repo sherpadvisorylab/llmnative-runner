@@ -199,6 +199,26 @@ describe('the runner over HTTP', () => {
         expect(models.json.providers.find((p: { id: string }) => p.id === 'claude-code')).toMatchObject({ accounts: 1, yours: 1, tenant: 0, available: 1 });
     });
 
+    it('2.27 (#45): the models say the version of an alias of Claude Code once run with it, the list of the models as before', async () => {
+        const init = (model: string) => `${JSON.stringify({ type: 'system', subtype: 'init', model, claude_code_version: '2.1.318' })}\n`;
+        const { call, tenantKey } = await start((exec) => ({ output: `${init(exec.env.RUNNER_MODEL === 'opus' ? 'claude-opus-5-5' : 'claude-sonnet-5-6')}${claudeResult('hello')}` }));
+        const ana = { key: tenantKey, headers: { 'x-runner-user': 'ana' } };
+        await call('POST', '/v1/accounts/claude-code', { ...ana, body: { token: TOKEN(1) } });
+        const claude = async () => (await call('GET', '/v1/models', ana)).json.providers.find((p: { id: string }) => p.id === 'claude-code');
+        // Never run here: no version, the same aliases as before.
+        expect(await claude()).toMatchObject({ models: ['haiku', 'sonnet', 'opus'], resolved: {} });
+        expect((await call('POST', '/v1/complete', { ...ana, body: { provider: 'claude-code', model: 'opus', prompt: 'hi' } })).status).toBe(200);
+        expect(await claude()).toMatchObject({ models: ['haiku', 'sonnet', 'opus'], resolved: { opus: 'claude-opus-5-5' } });
+        // A message of a chat teaches it too.
+        await call('POST', '/v1/chats', { ...ana, body: { id: 'abcdef45' } });
+        await call('POST', '/v1/chats/abcdef45/messages', { ...ana, body: { text: 'hi', model: { provider: 'claude-code', model: 'sonnet' } } });
+        const models = await call('GET', '/v1/models', ana);
+        expect((models.json.providers as Array<{ id: string; resolved?: unknown }>).find((p) => p.id === 'claude-code')!.resolved).toEqual({ opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-6' });
+        expect(models.text).not.toContain(TOKEN(1));
+        // A provider by use says no versions.
+        expect((models.json.providers as Array<{ id: string; resolved?: unknown }>).filter((p) => p.id !== 'claude-code').every((p) => p.resolved === undefined)).toBe(true);
+    });
+
     it('a tool of the client may have a hyphen in its name, as MCP allows (html-to-liquid_import); a bad name is left out', async () => {
         const { call, tenantKey, fake } = await start(() => ({ output: claudeResult('ok') }));
         const ana = { key: tenantKey, headers: { 'x-runner-user': 'ana' } };

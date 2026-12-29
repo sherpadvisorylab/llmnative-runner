@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [Unreleased]
+
+### Added
+- The version of the aliases of Claude Code (runner #45): `GET /v1/models` says for `claude-code`, next to the
+  aliases of `models` (unchanged), `resolved: { opus: "claude-opus-5-5", … }`, what each alias resolves to on this
+  runner. Learned from what Claude Code says when it runs (`model` and `claude_code_version` of its `system`/`init`
+  event, else the keys of `modelUsage` of its result, only a model of the family of the alias), in
+  `<DATA_DIR>/model-aliases.json`; learned again with another version of Claude Code or another agent image. An alias
+  not yet run on this image is not in `resolved`: never a value guessed.
+
 ## [2.26.0] - 2026-12-25
 
 ### Added

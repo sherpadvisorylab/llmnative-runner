@@ -437,6 +437,8 @@ export type Keys = { env: Record<string, string>; accounts: Record<string, Array
 
 export type ChatDeps = {
     tenant: string;
+    /** 2.27 (#45): told what Claude Code said of the model of an alias. */
+    aliases?: { learn: (alias: string, signals: HarnessSignals) => void };
     image: string;
     host: ChatHost;
     /** The keys a chat of this person runs with (theirs first, then the tenant's), and the accounts of each provider. */
@@ -652,6 +654,7 @@ export class ServerChats {
                     reader.push(chunk);
                 });
                 if (!chat.stopped) reader.end(code, tail);
+                if (engine !== 'opencode') this.deps.aliases?.learn(candidate.model, reader.signals);
                 const credit = !chat.stopped && !shown && ending?.type === 'error' ? creditOf(reader.signals, tail, this.now()) : undefined;
                 const usage = reader.signals.usage;
                 this.deps.log('chat answered', {

@@ -133,6 +133,8 @@ export function opencodeTextOf(output: string): string {
 
 export type CompletionDeps = {
     tenant: string;
+    /** 2.27 (#45): told what Claude Code said of the model of an alias. */
+    aliases?: { learn: (alias: string, signals: HarnessSignals) => void };
     image: string;
     host: ChatHost;
     /** The keys an answer for this person runs with (theirs first, then the tenant's). */
@@ -232,6 +234,7 @@ export class ServerCompletions {
                 // What the harness said in a structured way: the tokens, a limit that refused the run, the error.
                 const signals: HarnessSignals = {};
                 const structured = readSignals(output, claude ? readClaudeEvent : readOpencodeEvent, signals);
+                if (claude) this.deps.aliases?.learn(model, signals);
                 const paidBy = paidByOf(request.provider, account);
                 const ok = (text: string, usage?: RunUsage): CompletionAnswer => ({
                     text, ...(usage ? { usage } : {}), outcome: { status: 'ok', ...(usage ? { usage } : {}), paidBy, model },
