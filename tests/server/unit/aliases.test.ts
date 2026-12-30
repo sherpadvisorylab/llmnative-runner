@@ -34,16 +34,20 @@ describe('the versions of the aliases of Claude Code (#45)', () => {
         expect(new ModelAliases(file, IMAGE).resolved()).toEqual({ opus: 'claude-opus-5-5' });
     });
 
-    it('learned again with a new version of Claude Code or a new image', () => {
+    it('2.27.1: another version of Claude Code, or a run that teaches nothing, forgets no alias; a new image does', () => {
         const file = fileOf();
         const aliases = new ModelAliases(file, IMAGE);
         aliases.learn('opus', { model: 'claude-opus-5-5', claudeCode: '2.1.318' });
         aliases.learn('sonnet', { model: 'claude-sonnet-5-6', claudeCode: '2.1.318' });
-        // Another version of Claude Code: the others forgotten, this one kept.
+        // A run with a full id, in another image with another Claude Code: it teaches nothing and forgets nothing.
+        aliases.learn('claude-haiku-5-5', { model: 'claude-haiku-5-5', claudeCode: '2.0.9' });
+        aliases.learn('haiku', { model: 'claude-opus-5-5', claudeCode: '2.0.9' });
+        expect(aliases.resolved()).toEqual({ opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-6' });
+        // Another version of Claude Code: this alias takes its new version, the others stay.
         aliases.learn('sonnet', { model: 'claude-sonnet-5-7', claudeCode: '2.2.0' });
-        expect(aliases.resolved()).toEqual({ sonnet: 'claude-sonnet-5-7' });
+        expect(aliases.resolved()).toEqual({ opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-7' });
+        expect(JSON.parse(readFileSync(file, 'utf8'))).toMatchObject({ claudeCode: '2.2.0', resolved: { opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-7' } });
         // Another image: nothing known.
         expect(new ModelAliases(file, 'ghcr.io/sherpadvisorylab/llmnative-runner-agent:2.28.0').resolved()).toEqual({});
-        expect(JSON.parse(readFileSync(file, 'utf8'))).toMatchObject({ claudeCode: '2.2.0', resolved: { sonnet: 'claude-sonnet-5-7' } });
     });
 });
