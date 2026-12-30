@@ -14,6 +14,9 @@ describe('RunnerClient', () => {
         }));
         await client.as({ user: 'bob' }).models();
         expect((fetch.mock.calls[1] as unknown as [string, { headers: Record<string, string> }])[1].headers['x-runner-user']).toBe('bob');
+        // 2.30 (#55): the models read again from the providers.
+        await client.models({ fresh: true });
+        expect((fetch.mock.calls[2] as unknown as [string])[0]).toBe('https://runner.test/v1/models?fresh=1');
     });
 
     it('2.0: pairs for an app, labels completions and chats with the app and the project', async () => {

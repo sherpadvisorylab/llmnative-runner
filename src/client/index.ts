@@ -864,8 +864,9 @@ export class RunnerClient {
         return (await this.request<{ deleted: boolean }>('DELETE', `/v1/sessions/${encodeURIComponent(session)}`)).deleted;
     }
 
-    models(): Promise<RunnerModels> {
-        return this.request('GET', '/v1/models');
+    /** 2.30 (#55): `fresh`, the models read again from the providers (a menu opened to pick one); else the copy of the runner. */
+    models(options: { fresh?: boolean } = {}): Promise<RunnerModels> {
+        return this.request('GET', options.fresh ? '/v1/models?fresh=1' : '/v1/models');
     }
 
     complete(request: RunnerCompletionRequest): Promise<RunnerCompletion> {
