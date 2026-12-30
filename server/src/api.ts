@@ -1011,6 +1011,8 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 const tenant = runtime.tenant(scope.tenant)!;
                 const keys = runtime.accounts.keysFor(scope);
                 const connected = connectedAccounts(keys.env, keys.accounts);
+                // 2.30 (#55): `fresh=1` (a menu opened to pick a model) reads the providers again; else the copy.
+                const fresh = url.searchParams.get('fresh') === '1' || url.searchParams.get('fresh') === 'true';
                 const providers = await Promise.all(offerOf(keys, tenant.credit.exhausted).map(async (offer) => {
                     const listed = keys.accounts[offer.id] ?? [];
                     const counts = { yours: listed.filter((account) => account.id.startsWith('u:')).length, tenant: listed.filter((account) => account.id.startsWith('t:')).length };
@@ -1022,10 +1024,10 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                     try {
                         if (!secret) throw new ProviderModelsError(offer.id, 'no-secret');
                         if (offer.id === CLAUDE_CODE) {
-                            const resolved = await runtime.providerModels.claudeLatest(secret);
+                            const resolved = await runtime.providerModels.claudeLatest(secret, { fresh });
                             return { ...offer, models: Object.keys(resolved), resolved, ...counts };
                         }
-                        return { ...offer, models: (await runtime.providerModels.list(offer.id, secret)).map((model) => model.id), ...counts };
+                        return { ...offer, models: (await runtime.providerModels.list(offer.id, secret, { fresh })).map((model) => model.id), ...counts };
                     } catch (error) {
                         if (!(error instanceof ProviderModelsError)) throw error;
                         runtime.deps.log('models unavailable', { tenant: scope.tenant, provider: error.provider, detail: error.detail });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { PROVIDER_MODELS_TTL_MS, ProviderModels, ProviderModelsError, latestByFamily } from '../../../server/src/providerModels.ts';
+import { PROVIDER_MODELS_FRESH_MS, PROVIDER_MODELS_TTL_MS, ProviderModels, ProviderModelsError, latestByFamily } from '../../../server/src/providerModels.ts';
 
 // 2.29 (#53): the models of the subscriptions read from their providers, never from a list of the code.
 
@@ -48,6 +48,28 @@ describe('the models of the providers (#53)', () => {
         expect((await detail(failing(async () => answer(200, { data: [] })))).detail).toBe('empty');
         expect((await detail(failing(async () => answer(200, { data: [] })), 'anthropic')).detail).toBe('not-listed');
         await expect(failing(async () => answer(200, { data: [{ id: 'gpt-5' }] })).claudeLatest('tok')).rejects.toMatchObject({ message: 'models-unavailable', detail: 'empty' });
+    });
+
+    it('2.30 (#55): fresh reads the provider again and keeps it; one of the last minute counts; a fresh read that fails is an error', async () => {
+        let now = 0;
+        let calls = 0;
+        let answerWith: () => Response = () => answer(200, { data: [{ id: 'claude-opus-5-6', created_at: '2026-12-21T00:00:00Z' }] });
+        const models = new ProviderModels({ now: () => now, fetch: (async () => { calls += 1; return answerWith(); }) as unknown as typeof fetch });
+        await models.claudeLatest('tok');
+        now += PROVIDER_MODELS_FRESH_MS - 1;
+        await models.claudeLatest('tok', { fresh: true });
+        expect(calls).toBe(1);
+        now += 2;
+        answerWith = () => answer(200, { data: [{ id: 'claude-opus-5-7', created_at: '2027-01-10T00:00:00Z' }] });
+        expect(await models.claudeLatest('tok', { fresh: true })).toEqual({ opus: 'claude-opus-5-7' });
+        // Kept: the next read without fresh sees it.
+        expect(await models.claudeLatest('tok')).toEqual({ opus: 'claude-opus-5-7' });
+        expect(calls).toBe(2);
+        now += PROVIDER_MODELS_FRESH_MS + 1;
+        answerWith = () => answer(503);
+        await expect(models.claudeLatest('tok', { fresh: true })).rejects.toMatchObject({ detail: '503' });
+        // Without fresh, the copy still serves.
+        expect(await models.claudeLatest('tok')).toEqual({ opus: 'claude-opus-5-7' });
     });
 
     it('OpenCode Go: only its models of chat', async () => {

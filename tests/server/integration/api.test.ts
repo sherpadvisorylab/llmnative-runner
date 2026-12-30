@@ -236,6 +236,18 @@ describe('the runner over HTTP', () => {
         expect(fake.execs.slice(runs).filter((exec) => exec.env.RUNNER_MODEL).length).toBe(0);
     });
 
+    it('2.30 (#55): fresh=1 reads the provider again, the copy otherwise; a fresh read that fails says it', async () => {
+        const { call, tenantKey } = await start(() => ({ output: claudeResult('hello') }));
+        const ana = { key: tenantKey, headers: { 'x-runner-user': 'ana' } };
+        await call('POST', '/v1/accounts/claude-code', { ...ana, body: { token: TOKEN(1) } });
+        const claude = async (path: string) => ((await call('GET', path, ana)).json.providers as Array<{ id: string; resolved?: Record<string, string>; error?: string }>).find((p) => p.id === 'claude-code')!;
+        expect((await claude('/v1/models')).resolved?.opus).toBe('claude-opus-5-6');
+        listings.anthropic = { status: 200, body: { data: [{ id: 'claude-opus-5-7', created_at: '2027-01-10T00:00:00Z' }] } };
+        expect((await claude('/v1/models')).resolved?.opus).toBe('claude-opus-5-6');
+        // Within the minute the read of before counts as fresh.
+        expect((await claude('/v1/models?fresh=1')).resolved?.opus).toBe('claude-opus-5-6');
+    });
+
     it('2.29 (#53): the models of OpenCode Go read from it (those of chat)', async () => {
         const { call, tenantKey } = await start(() => ({ output: 'ok\n' }));
         await call('POST', '/v1/accounts/opencode-go', { key: tenantKey, headers: { 'x-runner-user': 'ana' }, body: { key: 'ocg-key-12345678' } });

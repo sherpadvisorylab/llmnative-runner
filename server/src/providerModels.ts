@@ -13,6 +13,8 @@ const ANTHROPIC_MODELS_URL = 'https://api.anthropic.com/v1/models?limit=1000';
 const OPENCODE_GO_MODELS_URL = 'https://opencode.ai/zen/go/v1/models';
 /** How long a listing is kept: a new model shows within this time. */
 export const PROVIDER_MODELS_TTL_MS = 6 * 60 * 60 * 1000;
+/** 2.30 (#55): a read asked fresh (the menu opened) takes one of the last minute as fresh, so reopening is not a call. */
+export const PROVIDER_MODELS_FRESH_MS = 60 * 1000;
 const LISTING_TIMEOUT_MS = 15_000;
 /** A model id of Claude as Anthropic lists it; its family the word after `claude-` (`claude-opus-5-6` → opus). */
 const CLAUDE_ID = /^claude-([a-z]+)-[a-z0-9.-]{1,80}$/;
@@ -62,20 +64,24 @@ export class ProviderModels {
         this.now = deps.now ?? (() => Date.now());
     }
 
-    /** The models of a provider as it lists them to this secret (its token, its key); cached. */
-    async list(provider: string, secret: string): Promise<ListedModel[]> {
+    /**
+     * The models of a provider as it lists them to this secret (its token, its key); cached. 2.30 (#55): `fresh` reads
+     * the provider again (one read of the last minute counts) and keeps it; a fresh read that fails is an error, never
+     * the copy of before.
+     */
+    async list(provider: string, secret: string, options: { fresh?: boolean } = {}): Promise<ListedModel[]> {
         // The secret never kept: the cache by its digest.
         const key = `${provider}:${createHash('sha256').update(secret).digest('hex')}`;
         const cached = this.cache.get(key);
-        if (cached && this.now() - cached.at < PROVIDER_MODELS_TTL_MS) return cached.models;
+        if (cached && this.now() - cached.at < (options.fresh ? PROVIDER_MODELS_FRESH_MS : PROVIDER_MODELS_TTL_MS)) return cached.models;
         const models = await this.read(provider, secret);
         this.cache.set(key, { at: this.now(), models });
         return models;
     }
 
     /** The families of Claude and the latest model of each, for this token. */
-    async claudeLatest(token: string): Promise<Record<string, string>> {
-        const latest = latestByFamily(await this.list(CLAUDE_CODE, token));
+    async claudeLatest(token: string, options: { fresh?: boolean } = {}): Promise<Record<string, string>> {
+        const latest = latestByFamily(await this.list(CLAUDE_CODE, token, options));
         if (!Object.keys(latest).length) throw new ProviderModelsError(CLAUDE_CODE, 'empty');
         return latest;
     }

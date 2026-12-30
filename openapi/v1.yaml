@@ -261,8 +261,8 @@ paths:
   /v1/models:
     get:
       summary: What can run now for the person (their accounts, then the tenant's)
-      parameters: [{ $ref: '#/components/parameters/tenant' }, { $ref: '#/components/parameters/user' }]
-      responses: { '200': { description: '{ providers: [{ id, models, accounts, available, yours, tenant, resolved?, error? }] } — 2.29 (#53): the models of a subscription read from its provider with its first account, cached 6 hours, never a list of the runner: claude-code its families (opus, sonnet, …: the word after claude- in the ids Anthropic lists) and resolved { family: latest id by date } ({ opus: claude-opus-5-6 }); opencode-go the ids of chat it lists. The listing not read: models [] and error models-unavailable. A provider by use: models [], any model the client names' } }
+      parameters: [{ $ref: '#/components/parameters/tenant' }, { $ref: '#/components/parameters/user' }, { name: fresh, in: query, required: false, schema: { type: string, enum: ['1', 'true'] }, description: '2.30: read the providers again' }]
+      responses: { '200': { description: '{ providers: [{ id, models, accounts, available, yours, tenant, resolved?, error? }] } — 2.29 (#53): the models of a subscription read from its provider with its first account, cached 6 hours, never a list of the runner: claude-code its families (opus, sonnet, …: the word after claude- in the ids Anthropic lists) and resolved { family: latest id by date } ({ opus: claude-opus-5-6 }); opencode-go the ids of chat it lists. The listing not read: models [] and error models-unavailable. A provider by use: models [], any model the client names. 2.30 (#55): ?fresh=1 reads the providers again (a read of the last 60 seconds counts) and keeps it; a fresh read that fails gives models-unavailable, never the copy' } }
   /v1/complete:
     post:
       summary: (complete) One answer, no tools

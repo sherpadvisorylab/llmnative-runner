@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.30.0] - 2026-12-30
+
+### Added
+- `GET /v1/models?fresh=1` (runner #55): the models of the subscriptions read again from their providers, for a menu
+  opened to pick one; the copy is updated, and a read of the last 60 seconds counts as fresh (reopening is no call).
+  A fresh read that fails gives `error: "models-unavailable"` for that provider, never the copy of before. Without
+  `fresh` nothing changes: the copy of 6 hours, also what a launch resolves a family with. Client:
+  `models({ fresh: true })`.
+
 ## [2.29.0] - 2026-12-30
 
 ### Changed
