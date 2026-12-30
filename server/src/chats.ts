@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { CLAUDE_CODE, accountKey, candidateEnv, connectedAccounts, opencodeModel, type Candidate } from './providers.ts';
-import { resolvedOf } from './aliases.ts';
+import { CLAUDE_CODE, accountKey, accountSecret, candidateEnv, connectedAccounts, opencodeModel, type Candidate } from './providers.ts';
+import { CLAUDE_FAMILY, ProviderModelsError, type ProviderModels } from './providerModels.ts';
 import { creditOf, paidByOf, readClaudeEvent, readOpencodeEvent, type HarnessSignals, type RunOutcome } from './outcome.ts';
 import { SYSTEM_FILE, contextLabel, opencodeConfigWith, type LaunchContext } from './launch.ts';
 
@@ -438,8 +438,8 @@ export type Keys = { env: Record<string, string>; accounts: Record<string, Array
 
 export type ChatDeps = {
     tenant: string;
-    /** 2.27 (#45): told what Claude Code said of the model of an alias. */
-    aliases?: { learn: (alias: string, signals: HarnessSignals) => void };
+    /** 2.29 (#53): the models of the provider, read from it: a family of Claude runs as its latest id. */
+    models?: Pick<ProviderModels, 'resolveClaude'>;
     image: string;
     host: ChatHost;
     /** The keys a chat of this person runs with (theirs first, then the tenant's), and the accounts of each provider. */
@@ -635,7 +635,18 @@ export class ServerChats {
         }, 30_000);
         try {
             for (const [index, account] of usable.entries()) {
-                const candidate: Candidate = { provider: model.provider, model: engine === 'opencode' ? opencodeModel(model.provider, model.model) : model.model, ...(model.variant ? { variant: model.variant } : {}), name: model.name ?? model.model, account };
+                // 2.29 (#53): a family of Claude launched as its latest id, read from the provider with this account;
+                // no listing, no message (never a guess).
+                let launched = model.model;
+                if (engine !== 'opencode' && CLAUDE_FAMILY.test(model.model)) {
+                    const found = await this.claudeModel(model.model, accountSecret(CLAUDE_CODE, account, env));
+                    if (typeof found !== 'string') {
+                        emit({ type: 'error', message: found.error, outcome: { status: 'failed', paidBy: paidByOf(model.provider, account), model: model.model } });
+                        break;
+                    }
+                    launched = found;
+                }
+                const candidate: Candidate = { provider: model.provider, model: engine === 'opencode' ? opencodeModel(model.provider, model.model) : launched, ...(model.variant ? { variant: model.variant } : {}), name: model.name ?? model.model, account };
                 const keys = candidateEnv(candidate, effort, env);
                 let tail = '';
                 // Its end (done, error) held back until it is known whether the account ran out of credit: then the
@@ -655,11 +666,10 @@ export class ServerChats {
                     reader.push(chunk);
                 });
                 if (!chat.stopped) reader.end(code, tail);
-                if (engine !== 'opencode') this.deps.aliases?.learn(candidate.model, reader.signals);
                 const credit = !chat.stopped && !shown && ending?.type === 'error' ? creditOf(reader.signals, tail, this.now()) : undefined;
                 const usage = reader.signals.usage;
-                // 2.28 (#51): the model an alias of Claude Code ran as, said with the outcome of this message.
-                const resolvedModel = engine !== 'opencode' ? resolvedOf(candidate.model, reader.signals) : undefined;
+                // 2.28 (#51): the model a family of Claude ran as, said with the outcome of this message.
+                const resolvedModel = engine !== 'opencode' && launched !== model.model ? launched : undefined;
                 this.deps.log('chat answered', {
                     tenant: this.deps.tenant, chat: id, ...chat.label, code, seconds: Math.round((this.now() - began) / 1000), account: account.id,
                     ...(chat.stopped ? { stopped: chat.stopped } : {}),
@@ -670,7 +680,7 @@ export class ServerChats {
                 });
                 // The outcome of the message (3.0): how it ended, its tokens, the account that paid, the model.
                 const outcome = (status: RunOutcome['status'], until?: number): RunOutcome => ({
-                    status, ...(usage ? { usage } : {}), paidBy: paidByOf(model.provider, account), model: candidate.model, ...(resolvedModel ? { resolvedModel } : {}),
+                    status, ...(usage ? { usage } : {}), paidBy: paidByOf(model.provider, account), model: engine === 'opencode' ? candidate.model : model.model, ...(resolvedModel ? { resolvedModel } : {}),
                     ...(until ? { until: new Date(until).toISOString() } : {}),
                 });
                 if (credit !== undefined) {
@@ -696,6 +706,18 @@ export class ServerChats {
             for (const answer of chat.calls.values()) answer({ result: 'The message ended before the client answered.', isError: true });
             chat.calls.clear();
             chat.lastActive = this.now();
+        }
+    }
+
+    /** The full id of a family of Claude from the listing of the provider, or the error said to the client. */
+    private async claudeModel(family: string, token: string | undefined): Promise<string | { error: 'models-unavailable' | 'no-model' }> {
+        if (!this.deps.models || !token) return { error: 'models-unavailable' };
+        try {
+            return (await this.deps.models.resolveClaude(family, token)) ?? { error: 'no-model' };
+        } catch (error) {
+            if (!(error instanceof ProviderModelsError)) throw error;
+            this.deps.log('models unavailable', { tenant: this.deps.tenant, provider: error.provider, detail: error.detail });
+            return { error: 'models-unavailable' };
         }
     }
 

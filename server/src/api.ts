@@ -10,7 +10,8 @@ import { isDefaultProvider, providerDefaultOf } from './defaults.ts';
 import { isProject, projectChoicesOf, tenantDefaultModel } from './choices.ts';
 import { LimitsError } from './limits.ts';
 import { readMachine } from './machine.ts';
-import { CLAUDE_CODE, accountKey } from './providers.ts';
+import { CLAUDE_CODE, accountKey, accountSecret, connectedAccounts } from './providers.ts';
+import { LISTED_PROVIDERS, ProviderModelsError } from './providerModels.ts';
 import { PERMISSIONS, PROJECT_ID, RegistryError, type KeyRecord, type Permission } from './registry.ts';
 import { migrateTenants } from './migrate.ts';
 import { sendWebResponse, toWebRequest } from './modules.ts';
@@ -1009,11 +1010,28 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 const scope = scopeOf(request, caller);
                 const tenant = runtime.tenant(scope.tenant)!;
                 const keys = runtime.accounts.keysFor(scope);
-                const providers = offerOf(keys, tenant.credit.exhausted).map((offer) => {
+                const connected = connectedAccounts(keys.env, keys.accounts);
+                const providers = await Promise.all(offerOf(keys, tenant.credit.exhausted).map(async (offer) => {
                     const listed = keys.accounts[offer.id] ?? [];
-                    // 2.27 (#45): Claude Code says the version each alias resolves to, those seen running (their last run).
-                    return { ...offer, ...(offer.id === CLAUDE_CODE ? { resolved: runtime.aliases.resolved() } : {}), yours: listed.filter((account) => account.id.startsWith('u:')).length, tenant: listed.filter((account) => account.id.startsWith('t:')).length };
-                });
+                    const counts = { yours: listed.filter((account) => account.id.startsWith('u:')).length, tenant: listed.filter((account) => account.id.startsWith('t:')).length };
+                    // 2.29 (#53): the models of a subscription read from its provider with its first account: Claude Code its
+                    // families (`opus`) and the latest id of each, OpenCode Go its ids. Not read: an error, never a list.
+                    const first = connected[offer.id]?.[0];
+                    if (!first || !(LISTED_PROVIDERS as readonly string[]).includes(offer.id)) return { ...offer, ...counts };
+                    const secret = accountSecret(offer.id, first, keys.env);
+                    try {
+                        if (!secret) throw new ProviderModelsError(offer.id, 'no-secret');
+                        if (offer.id === CLAUDE_CODE) {
+                            const resolved = await runtime.providerModels.claudeLatest(secret);
+                            return { ...offer, models: Object.keys(resolved), resolved, ...counts };
+                        }
+                        return { ...offer, models: (await runtime.providerModels.list(offer.id, secret)).map((model) => model.id), ...counts };
+                    } catch (error) {
+                        if (!(error instanceof ProviderModelsError)) throw error;
+                        runtime.deps.log('models unavailable', { tenant: scope.tenant, provider: error.provider, detail: error.detail });
+                        return { ...offer, models: [], error: 'models-unavailable', ...counts };
+                    }
+                }));
                 return send(response, 200, { providers });
             }
             if (area === 'complete' && !rest.length && request.method === 'POST') {

@@ -1,8 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import type { ChatHost, Keys } from './chats.ts';
 import { KEY_PROVIDERS, OPENCODE_GO, OPENCODE_ZEN } from './accounts.ts';
-import { CLAUDE_CODE, accountKey, candidateEnv, connectedAccounts, opencodeModel, type Candidate } from './providers.ts';
-import { resolvedOf } from './aliases.ts';
+import { CLAUDE_CODE, accountKey, accountSecret, candidateEnv, connectedAccounts, opencodeModel, type Candidate } from './providers.ts';
+import { CLAUDE_FAMILY, ProviderModelsError, type ProviderModels } from './providerModels.ts';
 import { creditOf, paidByOf, readClaudeEvent, readOpencodeEvent, readSignals, type HarnessSignals, type RunOutcome, type RunUsage } from './outcome.ts';
 import { SYSTEM_FILE, contextLabel, contextOf, opencodeConfigWith, systemOf, type LaunchContext } from './launch.ts';
 
@@ -12,16 +12,6 @@ import { SYSTEM_FILE, contextLabel, contextOf, opencodeConfigWith, systemOf, typ
 
 export const COMPLETION_PROVIDERS = [CLAUDE_CODE, OPENCODE_GO, OPENCODE_ZEN, ...KEY_PROVIDERS] as const;
 export type CompletionProvider = (typeof COMPLETION_PROVIDERS)[number];
-/** The models of Claude Code a client names: its aliases (a full id of a Claude model is taken too). */
-export const CLAUDE_CODE_MODELS = ['haiku', 'sonnet', 'opus'] as const;
-/**
- * The models of OpenCode Go a client names (bare, as `opencode-go/<model>` too): those its subscription serves (the
- * list of the OpenCode Go provider of @llmnative/react).
- */
-export const OPENCODE_GO_MODELS = [
-    'kimi-k3', 'kimi-k3.1-pro', 'glm-5.3', 'glm-5.3-flash', 'deepseek-v4.1-flash', 'deepseek-v4-pro',
-    'qwen3.8-max', 'qwen3.8-flash', 'minimax-m3', 'claude-haiku-5-5', 'gemini-4-argon',
-] as const;
 const MODEL_PATTERN = /^[a-z0-9][a-z0-9.:/_-]{1,80}$/;
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 export const COMPLETION_PROMPT_MAX = 200_000;
@@ -48,7 +38,7 @@ export class CompletionError extends Error {
     /** For `no-credit`: when the first account may have some again. */
     readonly until?: string;
 
-    constructor(message: 'invalid' | 'no-provider' | 'no-credit' | 'busy' | 'failed' | 'timeout', status: number, until?: number) {
+    constructor(message: 'invalid' | 'no-provider' | 'no-credit' | 'busy' | 'failed' | 'timeout' | 'models-unavailable' | 'no-model', status: number, until?: number) {
         super(message);
         this.status = status;
         if (until) this.until = new Date(until).toISOString();
@@ -66,7 +56,8 @@ export function completionRequestOf(body: unknown): CompletionRequest | undefine
     if (typeof provider !== 'string' || !(COMPLETION_PROVIDERS as readonly string[]).includes(provider)) return undefined;
     if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > COMPLETION_PROMPT_MAX) return undefined;
     if (typeof model !== 'string' || !MODEL_PATTERN.test(model) || model.includes('..')) return undefined;
-    if (provider === CLAUDE_CODE && !(CLAUDE_CODE_MODELS as readonly string[]).includes(model) && !/^claude-[a-z0-9.-]+$/.test(model)) return undefined;
+    // 2.29 (#53): Claude Code takes a family (`opus`, its latest model as Anthropic lists it) or a full id.
+    if (provider === CLAUDE_CODE && !CLAUDE_FAMILY.test(model) && !/^claude-[a-z0-9.-]+$/.test(model)) return undefined;
     if (effort !== undefined && !(EFFORTS as readonly unknown[]).includes(effort)) return undefined;
     return { provider: provider as CompletionProvider, prompt, model, ...(effort ? { effort: effort as CompletionRequest['effort'] } : {}), ...(context ? { context } : {}), ...(system ? { system } : {}) };
 }
@@ -134,8 +125,8 @@ export function opencodeTextOf(output: string): string {
 
 export type CompletionDeps = {
     tenant: string;
-    /** 2.27 (#45): told what Claude Code said of the model of an alias. */
-    aliases?: { learn: (alias: string, signals: HarnessSignals) => void };
+    /** 2.29 (#53): the models of the subscriptions, read from their provider (a family of Claude → its latest model). */
+    models?: Pick<ProviderModels, 'resolveClaude'>;
     image: string;
     host: ChatHost;
     /** The keys an answer for this person runs with (theirs first, then the tenant's). */
@@ -155,8 +146,9 @@ export function offerOf(keys: Keys, exhausted: (key: string) => boolean = () => 
         const accounts = connected[id] ?? [];
         return {
             id,
-            // The subscriptions serve their list; a provider by use any of its models, named by the client.
-            models: id === CLAUDE_CODE ? [...CLAUDE_CODE_MODELS] : id === OPENCODE_GO ? [...OPENCODE_GO_MODELS] : [],
+            // 2.29 (#53): the models of a subscription are read from its provider (GET /v1/models); a provider by use any
+            // of its models, named by the client.
+            models: [] as string[],
             kind: (KEY_PROVIDERS as readonly string[]).includes(id) ? 'usage' : 'subscription',
             accounts: accounts.length,
             available: accounts.filter((account) => !exhausted(accountKey(id, account))).length,
@@ -177,6 +169,24 @@ export class ServerCompletions {
 
     get load(): number {
         return this.running;
+    }
+
+    /** The full id Claude Code runs for a family or an id; the errors of the listing as errors of the answer. */
+    private async claudeModel(model: string, token: string | undefined): Promise<string> {
+        if (!CLAUDE_FAMILY.test(model)) return model;
+        if (!this.deps.models || !token) throw new CompletionError('models-unavailable', 502);
+        let launched: string | undefined;
+        try {
+            launched = await this.deps.models.resolveClaude(model, token);
+        } catch (error) {
+            if (error instanceof ProviderModelsError) {
+                this.deps.log('models unavailable', { tenant: this.deps.tenant, provider: error.provider, detail: error.detail });
+                throw new CompletionError('models-unavailable', 502);
+            }
+            throw error;
+        }
+        if (!launched) throw new CompletionError('no-model', 409);
+        return launched;
     }
 
     async complete(request: CompletionRequest, who: { key: string; user?: string; label?: { app?: string; project?: string } }): Promise<CompletionAnswer> {
@@ -215,7 +225,10 @@ export class ServerCompletions {
             const script = claude ? completionScript(fromFile, system) : opencodeCompletionScript(fromFile, Buffer.byteLength(request.prompt, 'utf8') > OPENCODE_ARGUMENT_MAX, system);
             const opencodeConfig = JSON.stringify(opencodeConfigWith(JSON.parse(OPENCODE_CONFIG) as Record<string, unknown>, system));
             for (const account of usable) {
-                const candidate: Candidate = { provider: request.provider, model, name: model, account };
+                // 2.29 (#53): a family of Claude runs as its latest model, read from Anthropic with this account; never a
+                // version known by the installed Claude Code, never a fallback.
+                const launched = claude ? await this.claudeModel(request.model, accountSecret(CLAUDE_CODE, account, env)) : model;
+                const candidate: Candidate = { provider: request.provider, model: launched, name: launched, account };
                 const keys = candidateEnv(candidate, claude ? request.effort : undefined, env);
                 let output = '';
                 let timedOut = false;
@@ -235,10 +248,9 @@ export class ServerCompletions {
                 // What the harness said in a structured way: the tokens, a limit that refused the run, the error.
                 const signals: HarnessSignals = {};
                 const structured = readSignals(output, claude ? readClaudeEvent : readOpencodeEvent, signals);
-                if (claude) this.deps.aliases?.learn(model, signals);
                 const paidBy = paidByOf(request.provider, account);
-                // 2.28 (#51): the model an alias of Claude Code ran as in this answer.
-                const resolvedModel = claude ? resolvedOf(model, signals) : undefined;
+                // 2.28 (#51): the model a family of Claude ran as in this answer.
+                const resolvedModel = claude && launched !== model ? launched : undefined;
                 const ok = (text: string, usage?: RunUsage): CompletionAnswer => ({
                     text, ...(usage ? { usage } : {}), outcome: { status: 'ok', ...(usage ? { usage } : {}), paidBy, model, ...(resolvedModel ? { resolvedModel } : {}) },
                 });

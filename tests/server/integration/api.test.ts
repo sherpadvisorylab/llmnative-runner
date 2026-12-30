@@ -10,6 +10,7 @@ import { ClaudeAccounts } from '../../../server/src/claudeAccounts.ts';
 import { readConfig } from '../../../server/src/config.ts';
 import { Runtime } from '../../../server/src/runtime.ts';
 import { Updater } from '../../../server/src/update.ts';
+import { listings } from '../../support/listings.ts';
 
 // The API end to end over HTTP, the containers of the harnesses faked: what each one is given, and what it prints.
 
@@ -191,7 +192,7 @@ describe('the runner over HTTP', () => {
         expect(answer.json).toEqual({
             text: 'hello', usage: { inputTokens: 10, outputTokens: 5 },
             // 3.0: who paid (the id of the account, never its label: "ana@example.com" stays out) and the model.
-            outcome: { status: 'ok', usage: { inputTokens: 10, outputTokens: 5 }, paidBy: { provider: 'claude-code', account: `u:${added.json.account.id}`, kind: 'subscription' }, model: 'sonnet' },
+            outcome: { status: 'ok', usage: { inputTokens: 10, outputTokens: 5 }, paidBy: { provider: 'claude-code', account: `u:${added.json.account.id}`, kind: 'subscription' }, model: 'sonnet', resolvedModel: 'claude-sonnet-5-6' },
         });
         expect(answer.text).not.toContain('ana@example.com');
         expect(fake.execs.at(-1)!.env.CLAUDE_CODE_OAUTH_TOKEN).toBe(TOKEN(1));
@@ -199,29 +200,53 @@ describe('the runner over HTTP', () => {
         expect(models.json.providers.find((p: { id: string }) => p.id === 'claude-code')).toMatchObject({ accounts: 1, yours: 1, tenant: 0, available: 1 });
     });
 
-    it('2.27 (#45): the models say the version of an alias of Claude Code once run with it, the list of the models as before', async () => {
-        const init = (model: string) => `${JSON.stringify({ type: 'system', subtype: 'init', model, claude_code_version: '2.1.318' })}\n`;
-        const { call, tenantKey } = await start((exec) => ({ output: `${init(exec.env.RUNNER_MODEL === 'opus' ? 'claude-opus-5-5' : 'claude-sonnet-5-6')}${claudeResult('hello')}` }));
+    it('2.29 (#53): the models of Claude Code read from Anthropic: its families and the latest of each, run by that id', async () => {
+        const { call, tenantKey, fake } = await start(() => ({ output: claudeResult('hello') }));
         const ana = { key: tenantKey, headers: { 'x-runner-user': 'ana' } };
         await call('POST', '/v1/accounts/claude-code', { ...ana, body: { token: TOKEN(1) } });
-        const claude = async () => (await call('GET', '/v1/models', ana)).json.providers.find((p: { id: string }) => p.id === 'claude-code');
-        // Never run here: no version, the same aliases as before.
-        expect(await claude()).toMatchObject({ models: ['haiku', 'sonnet', 'opus'], resolved: {} });
-        expect((await call('POST', '/v1/complete', { ...ana, body: { provider: 'claude-code', model: 'opus', prompt: 'hi' } })).status).toBe(200);
-        expect(await claude()).toMatchObject({ models: ['haiku', 'sonnet', 'opus'], resolved: { opus: 'claude-opus-5-5' } });
-        // A message of a chat teaches it too.
-        await call('POST', '/v1/chats', { ...ana, body: { id: 'abcdef45' } });
-        await call('POST', '/v1/chats/abcdef45/messages', { ...ana, body: { text: 'hi', model: { provider: 'claude-code', model: 'sonnet' } } });
         const models = await call('GET', '/v1/models', ana);
-        expect((models.json.providers as Array<{ id: string; resolved?: unknown }>).find((p) => p.id === 'claude-code')!.resolved).toEqual({ opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-6' });
+        const claude = (models.json.providers as Array<{ id: string; models: string[]; resolved?: unknown }>).find((p) => p.id === 'claude-code')!;
+        expect(claude).toMatchObject({ models: ['haiku', 'opus', 'sonnet'], resolved: { haiku: 'claude-haiku-5-5', opus: 'claude-opus-5-6', sonnet: 'claude-sonnet-5-6' } });
         expect(models.text).not.toContain(TOKEN(1));
-        // A provider by use says no versions.
-        expect((models.json.providers as Array<{ id: string; resolved?: unknown }>).filter((p) => p.id !== 'claude-code').every((p) => p.resolved === undefined)).toBe(true);
+        // A family runs as its latest id; a full id as it is.
+        expect((await call('POST', '/v1/complete', { ...ana, body: { provider: 'claude-code', model: 'opus', prompt: 'hi' } })).status).toBe(200);
+        expect(fake.execs.at(-1)!.env.RUNNER_MODEL).toBe('claude-opus-5-6');
+        expect((await call('POST', '/v1/complete', { ...ana, body: { provider: 'claude-code', model: 'claude-opus-5-5', prompt: 'hi' } })).status).toBe(200);
+        expect(fake.execs.at(-1)!.env.RUNNER_MODEL).toBe('claude-opus-5-5');
+        // A family Anthropic does not list: none run.
+        expect((await call('POST', '/v1/complete', { ...ana, body: { provider: 'claude-code', model: 'mythos', prompt: 'hi' } })).json).toEqual({ error: 'no-model' });
+    });
+
+    it('2.29 (#53): no listing of the provider, no model: an error, never a list of the code', async () => {
+        listings.anthropic = { status: 503 };
+        listings.opencodeGo = { status: 401 };
+        const { call, tenantKey, fake } = await start(() => ({ output: claudeResult('hello') }));
+        const ana = { key: tenantKey, headers: { 'x-runner-user': 'ana' } };
+        await call('POST', '/v1/accounts/claude-code', { ...ana, body: { token: TOKEN(1) } });
+        await call('POST', '/v1/accounts/opencode-go', { key: tenantKey, headers: { 'x-runner-user': 'ana' }, body: { key: 'ocg-key-12345678' } });
+        const providers = (await call('GET', '/v1/models', ana)).json.providers as Array<{ id: string; models: string[]; error?: string }>;
+        expect(providers.find((p) => p.id === 'claude-code')).toMatchObject({ models: [], error: 'models-unavailable' });
+        expect(providers.find((p) => p.id === 'opencode-go')).toMatchObject({ models: [], error: 'models-unavailable' });
+        const runs = fake.execs.length;
+        expect((await call('POST', '/v1/complete', { ...ana, body: { provider: 'claude-code', model: 'opus', prompt: 'hi' } })).json).toEqual({ error: 'models-unavailable' });
+        await call('POST', '/v1/chats', { ...ana, body: { id: 'abcdef53' } });
+        const message = await call('POST', '/v1/chats/abcdef53/messages', { ...ana, body: { text: 'hi', model: { provider: 'claude-code', model: 'opus' } } });
+        expect(message.text).toContain('"message":"models-unavailable"');
+        // Nothing ran, with no model.
+        expect(fake.execs.slice(runs).filter((exec) => exec.env.RUNNER_MODEL).length).toBe(0);
+    });
+
+    it('2.29 (#53): the models of OpenCode Go read from it (those of chat)', async () => {
+        const { call, tenantKey } = await start(() => ({ output: 'ok\n' }));
+        await call('POST', '/v1/accounts/opencode-go', { key: tenantKey, headers: { 'x-runner-user': 'ana' }, body: { key: 'ocg-key-12345678' } });
+        const providers = (await call('GET', '/v1/models', { key: tenantKey, headers: { 'x-runner-user': 'ana' } })).json.providers as Array<{ id: string; models: string[]; error?: string }>;
+        expect(providers.find((p) => p.id === 'opencode-go')).toEqual(expect.objectContaining({ models: ['kimi-k3', 'glm-5.2'] }));
+        expect(providers.find((p) => p.id === 'opencode-go')!.error).toBeUndefined();
     });
 
     it('2.28 (#51): the outcome of an answer and of a message says the model an alias ran as; none for a full id', async () => {
         const init = (model: string) => `${JSON.stringify({ type: 'system', subtype: 'init', model, claude_code_version: '2.1.358' })}\n`;
-        const { call, tenantKey } = await start((exec) => ({ output: `${init(exec.env.RUNNER_MODEL === 'opus' ? 'claude-opus-5-6' : exec.env.RUNNER_MODEL === 'sonnet' ? 'claude-sonnet-5-6' : 'claude-haiku-5-5')}${claudeResult('hello')}` }));
+        const { call, tenantKey } = await start((exec) => ({ output: `${init(exec.env.RUNNER_MODEL!)}${claudeResult('hello')}` }));
         const ana = { key: tenantKey, headers: { 'x-runner-user': 'ana' } };
         await call('POST', '/v1/accounts/claude-code', { ...ana, body: { token: TOKEN(1) } });
         const answer = await call('POST', '/v1/complete', { ...ana, body: { provider: 'claude-code', model: 'opus', prompt: 'hi' } });

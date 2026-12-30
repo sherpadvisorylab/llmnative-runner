@@ -5,7 +5,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { CHAT_LABEL, CHAT_SILENCE_MS, ChatError, CHAT_WORK_DIR, silentAfter, type ChatEvent, type Keys, type ServerChats } from './chats.ts';
-import { CLAUDE_CODE_MODELS, CompletionError, OPENCODE_GO_MODELS, offerOf, type CompletionProvider, type ServerCompletions } from './completions.ts';
+import { CompletionError, offerOf, type CompletionProvider, type ServerCompletions } from './completions.ts';
 import type { TenantDefaults } from './defaults.ts';
 import type { LaunchContext } from './launch.ts';
 import type { RunOutcome, RunUsage, PaidBy } from './outcome.ts';
@@ -581,8 +581,8 @@ export class PackageRunner {
         const tenant = scope.defaults[provider] ?? {};
         const model = request.options?.model
             ?? (ownDefault ? manifest.defaults.model : undefined)
-            ?? tenant.model
-            ?? (provider === CLAUDE_CODE ? CLAUDE_CODE_MODELS[1] : provider === OPENCODE_GO ? OPENCODE_GO_MODELS[0] : undefined);
+            // 2.29 (#53): no model in the code; none named, none run.
+            ?? tenant.model;
         if (!model) throw new PackageError('no-model', 409);
         const effort = request.options?.effort ?? (ownDefault ? manifest.defaults.effort : undefined) ?? tenant.effort;
         return { provider, model, ...(effort ? { effort } : {}) };
