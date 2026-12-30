@@ -5,8 +5,9 @@ import { writeJson } from './accounts.ts';
 // 2.27 (#45): the version each alias of Claude Code (`haiku`, `sonnet`, `opus`) resolves to on this runner. Claude Code
 // resolves an alias by itself to the latest model it knows: the runner keeps the alias (it updates by itself) and
 // learns what it stands for from what Claude Code says when it runs (`model` of its `system`/`init` event, else the
-// keys of `modelUsage` of its result). Learned anew when the version of Claude Code or the agent image changes; never
-// guessed: an alias not seen running has no version.
+// keys of `modelUsage` of its result). Learned anew when the agent image changes; never guessed: an alias not seen
+// running has no version. 2.27.1: another version of Claude Code no longer forgets them (a run in another image, or with
+// a full id, wiped all of them): each alias takes the version of its last run, the version of Claude Code kept with it.
 
 const ALIASES = ['haiku', 'sonnet', 'opus'] as const;
 const MODEL_ID = /^claude-[a-z0-9.-]{1,80}$/;
@@ -57,14 +58,13 @@ export class ModelAliases {
         return Object.fromEntries(ALIASES.filter((alias) => this.saved.resolved[alias]).map((alias) => [alias, this.saved.resolved[alias]!]));
     }
 
-    /** What a run of `alias` said of its model: kept; a new version of Claude Code forgets the others first. */
+    /** What a run of `alias` said of its model: the version of that alias, the others kept (2.27.1). */
     learn(alias: string, signals: ClaudeModelSignals): void {
-        const claudeCode = typeof signals.claudeCode === 'string' && signals.claudeCode.length <= 40 ? signals.claudeCode : undefined;
         const id = resolvedOf(alias, signals);
-        const renewed = !!claudeCode && claudeCode !== this.saved.claudeCode;
-        if (!renewed && (!id || this.saved.resolved[alias] === id)) return;
-        if (renewed) this.saved = { image: this.image, claudeCode, resolved: {} };
-        if (id) this.saved.resolved[alias] = id;
+        if (!id) return;
+        const claudeCode = typeof signals.claudeCode === 'string' && signals.claudeCode.length <= 40 ? signals.claudeCode : undefined;
+        if (this.saved.resolved[alias] === id && (!claudeCode || this.saved.claudeCode === claudeCode)) return;
+        this.saved = { image: this.image, ...(claudeCode ? { claudeCode } : this.saved.claudeCode ? { claudeCode: this.saved.claudeCode } : {}), resolved: { ...this.saved.resolved, [alias]: id } };
         writeJson(this.file, this.saved);
     }
 }

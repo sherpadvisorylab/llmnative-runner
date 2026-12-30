@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.27.1] - 2026-12-30
+
+### Fixed
+- The versions of the aliases of Claude Code (runner #45) are no longer all forgotten when a run reports another
+  version of Claude Code: a run in another image, or with a full id, wiped them, and `GET /v1/models` lost `resolved`.
+  Each alias now takes the version of its last run with it; only another agent image starts them anew.
+
 ## [2.27.0] - 2026-12-29
 
 ### Added
