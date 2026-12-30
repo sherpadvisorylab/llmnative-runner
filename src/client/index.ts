@@ -275,7 +275,7 @@ export type RunnerHeldWrite = { id: string; tool: string; input: Record<string, 
 export type RunnerRunStatus = 'ok' | 'below-threshold' | 'no-credit' | 'needs-approval' | 'cancelled' | 'error';
 export type RunnerRun = {
     runId: string; status: RunnerRunStatus; output?: unknown; error?: string; problems?: string[];
-    usage?: RunnerUsage; paidBy?: RunnerPaidBy; model?: string; until?: string;
+    usage?: RunnerUsage; paidBy?: RunnerPaidBy; model?: string; resolvedModel?: string; until?: string;
     /** 2.8: the writes held for a person, and what became of them. */
     writes?: RunnerHeldWrite[];
 };
@@ -312,7 +312,7 @@ export type RunnerUsage = { inputTokens: number; outputTokens: number; cacheRead
 /** Who paid for a run: the id of the account on the runner and its kind (never a key, a label or an email). */
 export type RunnerPaidBy = { provider: string; account: string; kind: 'subscription' | 'key' };
 /** The outcome of a run (3.0): how it ended, its tokens, the account that paid, the model; for `no-credit`, until when. */
-export type RunnerOutcome = { status: 'ok' | 'no-credit' | 'failed' | 'stopped'; usage?: RunnerUsage; paidBy?: RunnerPaidBy; model?: string; until?: string };
+export type RunnerOutcome = { status: 'ok' | 'no-credit' | 'failed' | 'stopped'; usage?: RunnerUsage; paidBy?: RunnerPaidBy; model?: string; /** 2.28: for an alias of Claude Code, the model it ran as (`claude-opus-5-6`). */ resolvedModel?: string; until?: string };
 export type RunnerCompletion = { text: string; usage?: RunnerUsage; outcome?: RunnerOutcome };
 
 export type RunnerChatTool = { name: string; description: string; inputSchema: Record<string, unknown>; endsTurn?: boolean };

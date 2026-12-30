@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.28.0] - 2026-12-30
+
+### Added
+- The model a turn actually ran as (runner #51): the outcome of an answer (`/v1/complete`), of a chat message (`done`
+  and `error`) and the result of a run (`/v1/run`) say `resolvedModel` next to `model` when `model` is an alias of
+  Claude Code (`model: "opus"`, `resolvedModel: "claude-opus-5-6"`), from what Claude Code said in that run (the same
+  signals `resolved` of `GET /v1/models` learns from). Absent for a full id, for opencode, or when Claude Code said
+  nothing: a client shows the alias, never a version guessed.
+
 ## [2.27.3] - 2026-12-30
 
 ### Changed
