@@ -4,6 +4,28 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.29.0] - 2026-12-30
+
+### Changed
+- The models of the subscriptions are read from their providers (runner #53), never from a list of the runner and with
+  no fallback: a new model or family needs no new release. `GET /v1/models` reads Anthropic's `GET /v1/models` with the
+  token of the first Claude Code account (cached 6 hours by a digest of the token): `models` are the families (the word
+  after `claude-` in the ids, so `fable` appears with no change) and `resolved` the latest id of each by its date
+  (`{ opus: "claude-opus-5-6" }`). OpenCode Go lists the ids of chat from `opencode.ai/zen/go/v1/models`.
+- A family named in `/v1/complete`, a chat message or a run is launched as its latest id (`RUNNER_MODEL` is the full
+  id), and `resolvedModel` says it; a full id runs as it is.
+- A run with no model named (options, manifest, project, tenant default) is refused with `no-model`: the runner has no
+  model of its own (it was `sonnet` for Claude Code and the first of a fixed list for OpenCode Go).
+
+### Added
+- `error: "models-unavailable"` on a provider of `GET /v1/models` whose listing could not be read (its `models` empty);
+  the same error for `/v1/complete` (502) and a chat message (an `error` event) that names a family then, `no-model`
+  (409) for a family the provider does not list. The log says `models unavailable` with the provider and the HTTP
+  status, never the token.
+
+### Removed
+- `model-aliases.json` and the versions learnt from the runs of Claude Code (2.27): the provider says them.
+
 ## [2.28.0] - 2026-12-30
 
 ### Added

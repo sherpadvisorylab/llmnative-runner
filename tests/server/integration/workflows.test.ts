@@ -45,7 +45,7 @@ const object = (properties: Record<string, unknown>, required: string[] = []) =>
 const writeTool = () => toolFiles('publish', '1.0.0', { effect: 'write', inputSchema: object({ pages: { type: 'number' } }, ['pages']), outputSchema: object({ url: { type: 'string' } }, ['url']) });
 const agent = (name: string, instruction: string, tools: string[] = []) => [
     ...agentFiles(name, {
-        label: name, execution: 'harness', tools, defaults: {},
+        label: name, execution: 'harness', tools, defaults: { model: 'sonnet' },
         commands: [{ name: 'work', summary: 'Works', instruction: 'prompts/work.md', inputSchema: object({ issue: { type: 'string' } }, ['issue']), outputSchema: object({ pages: { type: 'number' }, next: { type: 'string' }, status: { type: 'string' } }, ['pages']) }],
     }).filter((item) => item.path === 'agentico.json'),
     file('prompts/work.md', instruction),
@@ -705,7 +705,7 @@ describe('workflows (2.11)', () => {
         await runtime.workflows.idle();
         expect(done.result.model).toBe('opus');
         const message = execs.find((item) => !item.script.includes('git clone'))!;
-        expect(message.env).toMatchObject({ RUNNER_MODEL: 'opus', RUNNER_EFFORT: 'high' });
+        expect(message.env).toMatchObject({ RUNNER_MODEL: 'claude-opus-5-6', RUNNER_EFFORT: 'high' });
 
         options = { models: [{ provider: 'openai', model: 'gpt-5' }] };
         expect((await run()).launched).toHaveLength(1);
@@ -726,7 +726,7 @@ describe('workflows (2.11)', () => {
         const calls: Array<{ hook: string; input: any }> = [];
         const { runtime, call, acme, ready, runs, execs } = await start({
             hook: withModels(calls, { models: [{ provider: 'claude-code', model: 'sonnet' }, { provider: 'opencode-go', model: 'kimi-k3' }] }),
-            harness: async ({ env }) => (env.RUNNER_MODEL === 'sonnet' ? outOfCredit : { raw: '{"pages":2}\n' }),
+            harness: async ({ env }) => (env.RUNNER_MODEL === 'claude-sonnet-5-6' ? outOfCredit : { raw: '{"pages":2}\n' }),
         });
         await call('POST', '/v1/accounts/opencode-go', { key: acme, body: { key: 'ocg-key-12345678' } });
         await ready(workflow({ rules: { onError: 'status:blocked', failuresToError: 2 } }));
@@ -743,7 +743,7 @@ describe('workflows (2.11)', () => {
         expect(selects[1]!.input.event).toMatchObject({ type: 'credit', object: 'acme/site#12', agent: 'writer' });
         expect(selects[1]!.input.step).toBe(2);
         expect(second!.input.run).toMatchObject({ status: 'ok', output: { pages: 2 } });
-        expect(execs.filter((item) => !item.script.includes('git clone')).map((item) => item.env.RUNNER_MODEL)).toEqual(['sonnet', 'opencode-go/kimi-k3']);
+        expect(execs.filter((item) => !item.script.includes('git clone')).map((item) => item.env.RUNNER_MODEL)).toEqual(['claude-sonnet-5-6', 'opencode-go/kimi-k3']);
         expect((await runs()).map((run) => run.status).sort()).toEqual(['no-credit', 'ok']);
     });
 
@@ -778,11 +778,11 @@ describe('workflows (2.16)', () => {
         };
         // No choice yet: the models of the object (those of the package, as before).
         await run(1);
-        expect(models().at(-1)).toEqual(['sonnet', undefined]);
+        expect(models().at(-1)).toEqual(['claude-sonnet-5-6', undefined]);
         // Chosen in Agentico for the project and the agent: the next run takes it, the package unchanged.
         runtime.choices.set('acme', 'acme/site', { analyst: { provider: 'claude-code', model: 'opus', effort: 'high' } });
         await run(2);
-        expect(models().at(-1)).toEqual(['opus', 'high']);
+        expect(models().at(-1)).toEqual(['claude-opus-5-6', 'high']);
         // Another agent, no models of its own, no default of the tenant: the run does not start, and says so.
         object = { ...object, choice: { project: 'acme/site', agent: 'developer' }, options: undefined };
         await run(3);
@@ -790,7 +790,7 @@ describe('workflows (2.16)', () => {
         // The default of the tenant on the runner: its first provider with a model.
         runtime.defaults.set('acme', 'claude-code', { model: 'haiku', effort: 'low' });
         await run(4);
-        expect(models().at(-1)).toEqual(['haiku', 'low']);
+        expect(models().at(-1)).toEqual(['claude-haiku-5-5', 'low']);
         // An object that names no choice keeps the behaviour it had.
         object = { key: 'acme/site#20', state: ['needs:writer'], input: { issue: '#20' } };
         await run(5);

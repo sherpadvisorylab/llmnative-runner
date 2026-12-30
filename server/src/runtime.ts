@@ -24,7 +24,7 @@ import { PackageRunner, type RunScope, type ToolHost } from './run.ts';
 import { RunService } from './runs.ts';
 import { Workflows } from './workflows.ts';
 import { Follows } from './follows.ts';
-import { ModelAliases } from './aliases.ts';
+import { ProviderModels } from './providerModels.ts';
 
 // Everything the runner holds while it runs: its tenants and keys (registry), the accounts of every scope, and for
 // each tenant its chats, answers and credit. One object, created by main.ts (or by a test with fakes).
@@ -39,6 +39,8 @@ export type RuntimeDeps = {
     log: Log;
     /** 2.14: the limits of the machine set by the platform; by default in `limits.json` of DATA_DIR, the environment under them. */
     limits?: PlatformLimits;
+    /** 2.29 (#53): how the models of the providers are read; by default from their APIs. */
+    providerModels?: ProviderModels;
     /** How a Claude subscription is signed in; by default `claude setup-token` in a container of the agent image. */
     claude?: (file: string) => ClaudeAccounts;
     /** Where the containers call the tools of a chat back, from inside the network; none: chats without tools. */
@@ -85,8 +87,8 @@ export class Runtime {
     readonly defaults: DefaultsRegistry;
     /** 2.16: the models the tenants chose for the agents of their projects. */
     readonly choices: ModelChoices;
-    /** 2.27 (#45): the version each alias of Claude Code resolves to on this runner. */
-    readonly aliases: ModelAliases;
+    /** 2.29 (#53): the models of the subscriptions, read from their providers (never a list in the code). */
+    readonly providerModels: ProviderModels;
     /** 2.7: the packages of the apps, what each tenant switched on, and their runs. */
     readonly packages: PackageStore;
     readonly tenantPackages: TenantPackages;
@@ -122,7 +124,7 @@ export class Runtime {
         this.accounts = new AccountsRegistry(dir, deps.claude ?? ((file) => ClaudeAccounts.docker(file, deps.config.agentImage)));
         this.defaults = new DefaultsRegistry(dir);
         this.choices = new ModelChoices(dir);
-        this.aliases = new ModelAliases(join(dir, 'model-aliases.json'), deps.config.agentImage);
+        this.providerModels = deps.providerModels ?? new ProviderModels();
         this.packages = new PackageStore(dir, deps.now, builtInPackages(deps.config.version));
         this.tenantPackages = new TenantPackages(dir);
         this.connections = new TenantConnections(dir);
@@ -259,7 +261,7 @@ export class Runtime {
             const keys = (user?: string) => this.accounts.keysFor({ tenant: id, ...(user ? { user } : {}) });
             const chats = new ServerChats({
                 tenant: id,
-                aliases: this.aliases,
+                models: this.providerModels,
                 image: config.agentImage,
                 host,
                 keys,
@@ -271,7 +273,7 @@ export class Runtime {
             });
             const completions = new ServerCompletions({
                 tenant: id,
-                aliases: this.aliases,
+                models: this.providerModels,
                 image: config.agentImage,
                 host,
                 keys,

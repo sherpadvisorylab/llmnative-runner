@@ -19,7 +19,7 @@ export const toolFiles = (name = 'read_sitemap', version = '1.0.0', extra: Recor
 export const agentFiles = (name = 'classifier', extra: Record<string, unknown> = {}): TarFile[] => [
     file('agentico.json', {
         kind: 'agent', name, version: '0.1.0', label: 'Classifier', description: 'Says what an email is.', execution: 'model',
-        defaults: { threshold: 0.8 },
+        defaults: { threshold: 0.8, model: 'sonnet' },
         commands: [{ name: 'classify', summary: 'Classifies', instruction: 'prompts/classify.md', inputSchema: object({ subject: { type: 'string' } }, ['subject']), outputSchema: object({ kind: { enum: ['lead', 'spam'] }, confidence: { type: 'number' } }, ['kind']) }],
         ...extra,
     }),

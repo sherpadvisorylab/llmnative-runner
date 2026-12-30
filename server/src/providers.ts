@@ -93,6 +93,12 @@ export function candidateEnv(candidate: Candidate, effort: string | undefined, e
     return { ...keys, RUNNER_MODEL: candidate.model, ...(candidate.variant ? { RUNNER_VARIANT: candidate.variant } : {}) };
 }
 
+/** 2.29 (#53): the secret of an account of a provider (its token, its key), to read the models it may use. */
+export const accountSecret = (provider: string, account: Pick<Account, 'index'>, env: Record<string, string>): string | undefined => {
+    const name = NEEDS[provider]?.[0];
+    return name ? env[variable(name, account.index)] : undefined;
+};
+
 /** What a person reads of a try: the provider and, when it has several or a label, its account. */
 export const candidateName = (candidate: Pick<Candidate, 'provider' | 'account'>) =>
     (candidate.account.label ? `${candidate.provider} (${candidate.account.label})` : candidate.account.index > 1 ? `${candidate.provider} #${candidate.account.index}` : candidate.provider);

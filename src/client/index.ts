@@ -23,10 +23,12 @@ export type RunnerAccount = {
 };
 
 export type RunnerModels = {
-    /** `models`: the list a subscription serves; empty for a provider by use, which runs any model the client names. */
+    /** `models`: what a subscription serves, read from its provider (2.29: families for Claude Code); empty for a provider by use, which runs any model the client names. */
     providers: Array<{ id: RunnerProvider; kind: 'subscription' | 'usage'; models: string[]; accounts: number; available: number; yours: number; tenant: number;
-        /** 2.27 (#45), `claude-code` only: the version each alias resolves to on this runner (`{ opus: 'claude-opus-5-5' }`), as Claude Code said it running; an alias not yet seen running is not in it. */
-        resolved?: Record<string, string> }>;
+        /** 2.29 (#53), `claude-code` only: the latest id of each family, as Anthropic lists them to the account (`{ opus: 'claude-opus-5-6' }`). */
+        resolved?: Record<string, string>;
+        /** 2.29 (#53): the models of the subscription could not be read from its provider (`models` is then empty). */
+        error?: 'models-unavailable' }>;
 };
 
 /** A tenant: an organization (2.0), shared by the apps that work for it. `platforms`: the platform keys that see it. */

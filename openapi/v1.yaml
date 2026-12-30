@@ -262,14 +262,14 @@ paths:
     get:
       summary: What can run now for the person (their accounts, then the tenant's)
       parameters: [{ $ref: '#/components/parameters/tenant' }, { $ref: '#/components/parameters/user' }]
-      responses: { '200': { description: '{ providers: [{ id, models, accounts, available, yours, tenant, resolved? }] } — resolved (2.27, claude-code only): the version each alias resolved to in its last run, as Claude Code said it (kept across another image, 2.27.2) ({ opus: claude-opus-5-5 }); an alias not yet seen running is not in it' } }
+      responses: { '200': { description: '{ providers: [{ id, models, accounts, available, yours, tenant, resolved?, error? }] } — 2.29 (#53): the models of a subscription read from its provider with its first account, cached 6 hours, never a list of the runner: claude-code its families (opus, sonnet, …: the word after claude- in the ids Anthropic lists) and resolved { family: latest id by date } ({ opus: claude-opus-5-6 }); opencode-go the ids of chat it lists. The listing not read: models [] and error models-unavailable. A provider by use: models [], any model the client names' } }
   /v1/complete:
     post:
       summary: (complete) One answer, no tools
       parameters: [{ $ref: '#/components/parameters/tenant' }, { $ref: '#/components/parameters/user' }]
       requestBody: { content: { application/json: { schema: { type: object, properties: { provider: { enum: [claude-code, opencode-go, opencode, anthropic, openai, gemini, mistral, deepseek, openrouter] }, model: { type: string, description: 'For opencode, bare or as opencode names it (gemini → google/<model>)' }, prompt: { type: string, maxLength: 200000 }, effort: { enum: [low, medium, high, xhigh, max] } }, required: [provider, model, prompt] } } } }
       responses:
-        '200': { description: 'Request also takes context (2.3, a few short fields → RUNNER_CONTEXT and the log) and system (2.3, the system prompt). Answer: { text, usage?, outcome } — outcome (2.2): { status: ok|no-credit|failed|stopped, usage?, paidBy { provider, account, kind: subscription|key }, model, resolvedModel? (2.28: for an alias of Claude Code, the model it ran as), until? }' }
+        '200': { description: 'Request also takes context (2.3, a few short fields → RUNNER_CONTEXT and the log) and system (2.3, the system prompt). Answer: { text, usage?, outcome } — outcome (2.2): { status: ok|no-credit|failed|stopped, usage?, paidBy { provider, account, kind: subscription|key }, model, resolvedModel? (2.28: for a family of Claude Code, the model it ran as), until? }. 2.29 (#53): a family runs as its latest id read from Anthropic with the account; 502 models-unavailable when the listing cannot be read, 409 no-model for a family it does not list' }
         '409': { description: 'no-provider | no-credit (with until)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '429': { description: busy }
   /v1/packages:
