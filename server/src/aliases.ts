@@ -5,9 +5,11 @@ import { writeJson } from './accounts.ts';
 // 2.27 (#45): the version each alias of Claude Code (`haiku`, `sonnet`, `opus`) resolves to on this runner. Claude Code
 // resolves an alias by itself to the latest model it knows: the runner keeps the alias (it updates by itself) and
 // learns what it stands for from what Claude Code says when it runs (`model` of its `system`/`init` event, else the
-// keys of `modelUsage` of its result). Learned anew when the agent image changes; never guessed: an alias not seen
-// running has no version. 2.27.1: another version of Claude Code no longer forgets them (a run in another image, or with
-// a full id, wiped all of them): each alias takes the version of its last run, the version of Claude Code kept with it.
+// keys of `modelUsage` of its result). Never guessed: an alias not seen running has no version. 2.27.1: another version
+// of Claude Code no longer forgets them (a run in another image, or with a full id, wiped all of them): each alias takes
+// the version of its last run, the version of Claude Code kept with it. 2.27.2: a restart with another agent image no
+// longer forgets them either (a deploy that wrote the image otherwise wiped them all): each alias keeps the version of
+// its last run until it runs again; the image is kept with them, as the version of Claude Code.
 
 const ALIASES = ['haiku', 'sonnet', 'opus'] as const;
 const MODEL_ID = /^claude-[a-z0-9.-]{1,80}$/;
@@ -49,8 +51,9 @@ export class ModelAliases {
         } catch {
             // Broken: learned again.
         }
-        const valid = saved && typeof saved.resolved === 'object' && saved.resolved !== null && saved.image === image;
-        this.saved = valid ? { image, ...(typeof saved!.claudeCode === 'string' ? { claudeCode: saved!.claudeCode } : {}), resolved: { ...saved!.resolved } } : { image, resolved: {} };
+        const valid = saved && typeof saved.resolved === 'object' && saved.resolved !== null && !Array.isArray(saved.resolved);
+        const resolved = valid ? Object.fromEntries(ALIASES.flatMap((alias) => { const id = modelIdOf(saved!.resolved[alias]); return id && id.includes(alias) ? [[alias, id]] : []; })) : {};
+        this.saved = { image, ...(valid && typeof saved!.claudeCode === 'string' ? { claudeCode: saved!.claudeCode } : {}), resolved };
     }
 
     /** The aliases with a known version (`{ opus: 'claude-opus-5-5' }`); none for one never seen running. */
