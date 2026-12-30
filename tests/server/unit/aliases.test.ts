@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -34,7 +34,7 @@ describe('the versions of the aliases of Claude Code (#45)', () => {
         expect(new ModelAliases(file, IMAGE).resolved()).toEqual({ opus: 'claude-opus-5-5' });
     });
 
-    it('2.27.1: another version of Claude Code, or a run that teaches nothing, forgets no alias; a new image does', () => {
+    it('2.27.1: another version of Claude Code, or a run that teaches nothing, forgets no alias', () => {
         const file = fileOf();
         const aliases = new ModelAliases(file, IMAGE);
         aliases.learn('opus', { model: 'claude-opus-5-5', claudeCode: '2.1.318' });
@@ -47,7 +47,21 @@ describe('the versions of the aliases of Claude Code (#45)', () => {
         aliases.learn('sonnet', { model: 'claude-sonnet-5-7', claudeCode: '2.2.0' });
         expect(aliases.resolved()).toEqual({ opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-7' });
         expect(JSON.parse(readFileSync(file, 'utf8'))).toMatchObject({ claudeCode: '2.2.0', resolved: { opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-7' } });
-        // Another image: nothing known.
-        expect(new ModelAliases(file, 'ghcr.io/sherpadvisorylab/llmnative-runner-agent:2.28.0').resolved()).toEqual({});
+    });
+
+    it('2.27.2: a restart with another agent image keeps every alias until it runs again; a broken file is learned anew', () => {
+        const file = fileOf();
+        const aliases = new ModelAliases(file, IMAGE);
+        aliases.learn('opus', { model: 'claude-opus-5-5', claudeCode: '2.1.318' });
+        aliases.learn('sonnet', { model: 'claude-sonnet-5-5', claudeCode: '2.1.318' });
+        const next = new ModelAliases(file, 'ghcr.io/sherpadvisorylab/llmnative-runner-agent:2.28.0');
+        expect(next.resolved()).toEqual({ opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-5' });
+        next.learn('sonnet', { model: 'claude-sonnet-5-6', claudeCode: '2.2.0' });
+        expect(next.resolved()).toEqual({ opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-6' });
+        expect(JSON.parse(readFileSync(file, 'utf8'))).toMatchObject({ image: 'ghcr.io/sherpadvisorylab/llmnative-runner-agent:2.28.0', claudeCode: '2.2.0' });
+        writeFileSync(file, JSON.stringify({ image: IMAGE, resolved: { opus: 'claude-haiku-4-5', sonnet: 'not a model; rm -rf', haiku: 'claude-haiku-5-5' } }));
+        expect(new ModelAliases(file, IMAGE).resolved()).toEqual({ haiku: 'claude-haiku-5-5' });
+        writeFileSync(file, '{ broken');
+        expect(new ModelAliases(file, IMAGE).resolved()).toEqual({});
     });
 });

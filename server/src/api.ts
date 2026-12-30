@@ -1011,7 +1011,7 @@ export function createRunnerServer(runtime: Runtime, options: ServerOptions = {}
                 const keys = runtime.accounts.keysFor(scope);
                 const providers = offerOf(keys, tenant.credit.exhausted).map((offer) => {
                     const listed = keys.accounts[offer.id] ?? [];
-                    // 2.27 (#45): Claude Code says the version each alias resolves to, those seen running on this image.
+                    // 2.27 (#45): Claude Code says the version each alias resolves to, those seen running (their last run).
                     return { ...offer, ...(offer.id === CLAUDE_CODE ? { resolved: runtime.aliases.resolved() } : {}), yours: listed.filter((account) => account.id.startsWith('u:')).length, tenant: listed.filter((account) => account.id.startsWith('t:')).length };
                 });
                 return send(response, 200, { providers });
