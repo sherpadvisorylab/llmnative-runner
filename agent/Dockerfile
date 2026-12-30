@@ -7,7 +7,7 @@ FROM node:24-bookworm-slim
 
 # A new version of a harness is adopted on purpose, by changing it here.
 ARG OPENCODE_VERSION=1.19.3
-ARG CLAUDE_CODE_VERSION=2.1.318
+ARG CLAUDE_CODE_VERSION=2.1.358
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates tini python3 \

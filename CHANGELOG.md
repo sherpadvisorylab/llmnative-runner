@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 Images and npm package share the version.
 
+## [2.27.3] - 2026-12-30
+
+### Changed
+- Claude Code 2.1.358 in the agent image (was 2.1.318, of 2026-11-03): its aliases `opus` and `sonnet` resolve to the
+  latest models of the subscription (Opus 5.6, Sonnet 5.6), unknown to the version before. The options the runner passes
+  to it are unchanged. `resolved` of `GET /v1/models` takes the new version of each alias at its first run.
+
 ## [2.27.2] - 2026-12-30
 
 ### Fixed
