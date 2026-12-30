@@ -76,6 +76,8 @@ export type RunResult = {
     usage?: RunUsage;
     paidBy?: PaidBy;
     model?: string;
+    /** 2.28 (#51): for an alias of Claude Code, the model it ran as. */
+    resolvedModel?: string;
     until?: string;
     /** 2.8: the writes of its tools held for a person (`needs-approval`), and what became of them. */
     writes?: HeldWrite[];
@@ -626,7 +628,7 @@ export class PackageRunner {
             throw error;
         }
         const outcome = answer.outcome;
-        const said = { ...(answer.usage ? { usage: answer.usage } : {}), ...(outcome?.paidBy ? { paidBy: outcome.paidBy } : {}), ...(outcome?.model ? { model: outcome.model } : {}) };
+        const said = { ...(answer.usage ? { usage: answer.usage } : {}), ...(outcome?.paidBy ? { paidBy: outcome.paidBy } : {}), ...(outcome?.model ? { model: outcome.model } : {}), ...(outcome?.resolvedModel ? { resolvedModel: outcome.resolvedModel } : {}) };
         return this.finish(runId, answer.text, command, request.options?.threshold ?? manifest.defaults.threshold, said);
     }
 
@@ -742,7 +744,7 @@ export class PackageRunner {
             if (cancelWatch) clearInterval(cancelWatch);
             await Promise.allSettled(calls);
         }
-        const said = { ...(outcome?.usage ? { usage: outcome.usage } : {}), ...(outcome?.paidBy ? { paidBy: outcome.paidBy } : {}), ...(outcome?.model ? { model: outcome.model } : {}) };
+        const said = { ...(outcome?.usage ? { usage: outcome.usage } : {}), ...(outcome?.paidBy ? { paidBy: outcome.paidBy } : {}), ...(outcome?.model ? { model: outcome.model } : {}), ...(outcome?.resolvedModel ? { resolvedModel: outcome.resolvedModel } : {}) };
         if (hooks.cancelled?.()) return { runId, status: 'cancelled', ...said };
         if (outcome?.status === 'no-credit') {
             const until = outcome.until ?? creditUntil(open.scope, open.model.provider);

@@ -25,6 +25,8 @@ export type RunOutcome = {
     usage?: RunUsage;
     paidBy?: PaidBy;
     model?: string;
+    /** 2.28 (#51): for an alias of Claude Code, the model it ran as in this turn (`claude-opus-5-6`); else absent. */
+    resolvedModel?: string;
     /** For `no-credit`: when the account may have some again (ISO). */
     until?: string;
 };

@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { CLAUDE_CODE, accountKey, candidateEnv, connectedAccounts, opencodeModel, type Candidate } from './providers.ts';
+import { resolvedOf } from './aliases.ts';
 import { creditOf, paidByOf, readClaudeEvent, readOpencodeEvent, type HarnessSignals, type RunOutcome } from './outcome.ts';
 import { SYSTEM_FILE, contextLabel, opencodeConfigWith, type LaunchContext } from './launch.ts';
 
@@ -657,6 +658,8 @@ export class ServerChats {
                 if (engine !== 'opencode') this.deps.aliases?.learn(candidate.model, reader.signals);
                 const credit = !chat.stopped && !shown && ending?.type === 'error' ? creditOf(reader.signals, tail, this.now()) : undefined;
                 const usage = reader.signals.usage;
+                // 2.28 (#51): the model an alias of Claude Code ran as, said with the outcome of this message.
+                const resolvedModel = engine !== 'opencode' ? resolvedOf(candidate.model, reader.signals) : undefined;
                 this.deps.log('chat answered', {
                     tenant: this.deps.tenant, chat: id, ...chat.label, code, seconds: Math.round((this.now() - began) / 1000), account: account.id,
                     ...(chat.stopped ? { stopped: chat.stopped } : {}),
@@ -667,7 +670,7 @@ export class ServerChats {
                 });
                 // The outcome of the message (3.0): how it ended, its tokens, the account that paid, the model.
                 const outcome = (status: RunOutcome['status'], until?: number): RunOutcome => ({
-                    status, ...(usage ? { usage } : {}), paidBy: paidByOf(model.provider, account), model: candidate.model,
+                    status, ...(usage ? { usage } : {}), paidBy: paidByOf(model.provider, account), model: candidate.model, ...(resolvedModel ? { resolvedModel } : {}),
                     ...(until ? { until: new Date(until).toISOString() } : {}),
                 });
                 if (credit !== undefined) {

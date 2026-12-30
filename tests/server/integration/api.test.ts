@@ -219,6 +219,21 @@ describe('the runner over HTTP', () => {
         expect((models.json.providers as Array<{ id: string; resolved?: unknown }>).filter((p) => p.id !== 'claude-code').every((p) => p.resolved === undefined)).toBe(true);
     });
 
+    it('2.28 (#51): the outcome of an answer and of a message says the model an alias ran as; none for a full id', async () => {
+        const init = (model: string) => `${JSON.stringify({ type: 'system', subtype: 'init', model, claude_code_version: '2.1.358' })}\n`;
+        const { call, tenantKey } = await start((exec) => ({ output: `${init(exec.env.RUNNER_MODEL === 'opus' ? 'claude-opus-5-6' : exec.env.RUNNER_MODEL === 'sonnet' ? 'claude-sonnet-5-6' : 'claude-haiku-5-5')}${claudeResult('hello')}` }));
+        const ana = { key: tenantKey, headers: { 'x-runner-user': 'ana' } };
+        await call('POST', '/v1/accounts/claude-code', { ...ana, body: { token: TOKEN(1) } });
+        const answer = await call('POST', '/v1/complete', { ...ana, body: { provider: 'claude-code', model: 'opus', prompt: 'hi' } });
+        expect(answer.json.outcome).toMatchObject({ status: 'ok', model: 'opus', resolvedModel: 'claude-opus-5-6' });
+        const full = await call('POST', '/v1/complete', { ...ana, body: { provider: 'claude-code', model: 'claude-haiku-5-5', prompt: 'hi' } });
+        expect(full.json.outcome.model).toBe('claude-haiku-5-5');
+        expect(full.json.outcome.resolvedModel).toBeUndefined();
+        await call('POST', '/v1/chats', { ...ana, body: { id: 'abcdef51' } });
+        const message = await call('POST', '/v1/chats/abcdef51/messages', { ...ana, body: { text: 'hi', model: { provider: 'claude-code', model: 'sonnet' } } });
+        expect(message.text).toContain('"model":"sonnet","resolvedModel":"claude-sonnet-5-6"');
+    });
+
     it('a tool of the client may have a hyphen in its name, as MCP allows (html-to-liquid_import); a bad name is left out', async () => {
         const { call, tenantKey, fake } = await start(() => ({ output: claudeResult('ok') }));
         const ana = { key: tenantKey, headers: { 'x-runner-user': 'ana' } };

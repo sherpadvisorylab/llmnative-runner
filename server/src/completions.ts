@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import type { ChatHost, Keys } from './chats.ts';
 import { KEY_PROVIDERS, OPENCODE_GO, OPENCODE_ZEN } from './accounts.ts';
 import { CLAUDE_CODE, accountKey, candidateEnv, connectedAccounts, opencodeModel, type Candidate } from './providers.ts';
+import { resolvedOf } from './aliases.ts';
 import { creditOf, paidByOf, readClaudeEvent, readOpencodeEvent, readSignals, type HarnessSignals, type RunOutcome, type RunUsage } from './outcome.ts';
 import { SYSTEM_FILE, contextLabel, contextOf, opencodeConfigWith, systemOf, type LaunchContext } from './launch.ts';
 
@@ -236,8 +237,10 @@ export class ServerCompletions {
                 const structured = readSignals(output, claude ? readClaudeEvent : readOpencodeEvent, signals);
                 if (claude) this.deps.aliases?.learn(model, signals);
                 const paidBy = paidByOf(request.provider, account);
+                // 2.28 (#51): the model an alias of Claude Code ran as in this answer.
+                const resolvedModel = claude ? resolvedOf(model, signals) : undefined;
                 const ok = (text: string, usage?: RunUsage): CompletionAnswer => ({
-                    text, ...(usage ? { usage } : {}), outcome: { status: 'ok', ...(usage ? { usage } : {}), paidBy, model },
+                    text, ...(usage ? { usage } : {}), outcome: { status: 'ok', ...(usage ? { usage } : {}), paidBy, model, ...(resolvedModel ? { resolvedModel } : {}) },
                 });
                 let answer: CompletionAnswer | undefined;
                 if (!timedOut && claude) {
